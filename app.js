@@ -1,0 +1,1372 @@
+/* =====================================================================
+   TRONADURA · app de avance de pozos  (v1)
+   - Funciona sin conexión: las marcas quedan en el celular y se envían
+     solas cuando vuelve internet.
+   - Los datos viven en Supabase; las claves se validan en la base de datos.
+   ===================================================================== */
+(function (root) {
+'use strict';
+
+const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
+const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
+const VERSION_APP = 'v1';
+
+/* ---------------------------------------------------------------------
+   Constantes y utilidades
+   --------------------------------------------------------------------- */
+const AREAS = [
+  { id: 'perforacion', nombre: 'Perforación',   icono: '🔩' },
+  { id: 'geologia',    nombre: 'Geología',      icono: '🪨' },
+  { id: 'tronadura',   nombre: 'Tronadura',     icono: '💥' },
+  { id: 'geomensura',  nombre: 'Geomensura',    icono: '📐' },
+  { id: 'admin',       nombre: 'Administrador', icono: '👑' }
+];
+const PINTAN = ['perforacion', 'geologia', 'tronadura'];   // áreas con capa de pintado
+const COLOR_SIN_MARCA = '#6b7280';
+const HIT_PX = 18;
+
+const nombreArea = (id) => (AREAS.find((a) => a.id === id) || {}).nombre || id;
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const keyOf = (p, w, a) => p + '|' + w + '|' + a;
+const $ = (id) => document.getElementById(id);
+
+function fmtHora(t) {
+  if (!t) return '';
+  const d = new Date(t);
+  const hoy = new Date();
+  const hm = d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (d.toDateString() === hoy.toDateString()) return hm;
+  return d.toLocaleDateString('es-CL', { day: '2-digit', month: '2-digit' }) + ' ' + hm;
+}
+function listaIds(ids, max) {
+  max = max || 15;
+  const a = ids.slice(0, max).join(', ');
+  return ids.length > max ? a + ' y ' + (ids.length - max) + ' más' : a;
+}
+
+/* ---------------------------------------------------------------------
+   Estado de la app
+   --------------------------------------------------------------------- */
+const S = {
+  sessions: {},        // área -> {token, nombre, expira}   (puede haber varias guardadas)
+  session: null,       // sesión activa {area, token, nombre, expira}
+  pinChecks: {},       // área -> {salt, hash}  (para validar la clave sin internet)
+  cache: null,         // datos vigentes bajados del servidor (normalizados)
+  archivados: {},      // planoId -> {plano, pozos, marcas:Map}  (planos tronados abiertos)
+  queue: [],           // marcas pendientes de enviar
+  pend: new Map(),     // índice de la cola: p|w|a -> marca
+  screen: 'home',
+  view: 'geologia',    // capa que se está viendo
+  planoId: null,
+  archivado: false,
+  mode: 'punto',       // punto | area | varios
+  brush: undefined,    // undefined = nada elegido | 'borrar' | id de estado
+  sel: new Set(),
+  undo: null,
+  syncing: false,
+  syncAgain: false,
+  offline: false,
+  error: null,
+  lastSync: null,
+  vp: { s: 1, tx: 0, ty: 0, fit: 1 },
+  fitKey: null,
+  userMoved: false,
+  rect: null,
+  pinBuf: '',
+  pinArea: null,
+  pinBusy: false
+};
+let geoCache = new WeakMap();
+
+function resetState() {   // solo para pruebas
+  Object.assign(S, {
+    sessions: {}, session: null, pinChecks: {}, cache: null, archivados: {}, queue: [],
+    pend: new Map(), view: 'geologia', planoId: null, archivado: false, mode: 'punto',
+    brush: undefined, sel: new Set(), undo: null, syncing: false, syncAgain: false,
+    offline: false, error: null, lastSync: null, fitKey: null
+  });
+  geoCache = new WeakMap();
+}
+
+/* ---------------------------------------------------------------------
+   Almacenamiento local (IndexedDB, con respaldo en memoria)
+   --------------------------------------------------------------------- */
+const mem = new Map();
+let idb = null;
+const Store = {
+  init() {
+    return new Promise((res) => {
+      if (typeof indexedDB === 'undefined') return res();
+      try {
+        const r = indexedDB.open('tronadura', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        r.onsuccess = () => { idb = r.result; res(); };
+        r.onerror = () => res();
+        r.onblocked = () => res();
+      } catch (e) { res(); }
+    });
+  },
+  get(k) {
+    return new Promise((res) => {
+      if (!idb) return res(mem.get(k));
+      try {
+        const r = idb.transaction('kv').objectStore('kv').get(k);
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => res(undefined);
+      } catch (e) { res(mem.get(k)); }
+    });
+  },
+  set(k, v) {
+    return new Promise((res) => {
+      if (!idb) { mem.set(k, v); return res(); }
+      try {
+        const tx = idb.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put(v, k);
+        tx.oncomplete = () => res();
+        tx.onerror = () => { mem.set(k, v); res(); };
+        tx.onabort = () => { mem.set(k, v); res(); };
+      } catch (e) { mem.set(k, v); res(); }
+    });
+  }
+};
+
+/* ---------------------------------------------------------------------
+   Llamadas a Supabase (funciones RPC)
+   --------------------------------------------------------------------- */
+function configurado() {
+  return !!CONFIG.SUPABASE_URL && !/TU-PROYECTO/.test(CONFIG.SUPABASE_URL) &&
+         !!CONFIG.SUPABASE_ANON_KEY && !/TU-CLAVE/.test(CONFIG.SUPABASE_ANON_KEY);
+}
+
+async function rpc(fn, args) {
+  if (!configurado()) {
+    const e = new Error('Falta configurar config.js (dirección y clave pública de Supabase).');
+    e.config = true;
+    throw e;
+  }
+  const headers = { 'Content-Type': 'application/json', apikey: CONFIG.SUPABASE_ANON_KEY };
+  if (/^eyJ/.test(CONFIG.SUPABASE_ANON_KEY)) headers.Authorization = 'Bearer ' + CONFIG.SUPABASE_ANON_KEY;
+  let r;
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 25000) : null;
+  try {
+    r = await fetch(CONFIG.SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1/rpc/' + fn, {
+      method: 'POST', headers, body: JSON.stringify(args || {}), signal: ctl ? ctl.signal : undefined
+    });
+  } catch (err) {
+    const e = new Error('Sin conexión');
+    e.red = true;
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  let body = null;
+  try { body = await r.json(); } catch (_) { /* sin cuerpo */ }
+  if (!r.ok) {
+    const msg = (body && (body.message || body.error_description || body.error || body.hint)) || ('Error ' + r.status);
+    const e = new Error(msg);
+    e.status = r.status;
+    e.sesion = /SESION_INVALIDA/.test(msg);
+    throw e;
+  }
+  return body;
+}
+
+/* ---------------------------------------------------------------------
+   Lector del CSV de Geomensura (sin encabezados, 7 columnas por posición)
+   1 Este · 2 Norte · 3 Largo · 4 ID pozo · 5 Cota · 6 Versión · 7 Código plano
+   --------------------------------------------------------------------- */
+function parseCsv(texto) {
+  const errores = [];
+  const avisos = [];
+  const lineas = String(texto || '').replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length);
+  if (!lineas.length) return { planos: [], errores: ['El archivo está vacío.'], avisos, filas: 0 };
+
+  const sep = lineas[0].indexOf(';') >= 0 ? ';' : (lineas[0].indexOf('\t') >= 0 ? '\t' : ',');
+  const filas = [];
+  lineas.forEach((l, i) => {
+    let cols = l.split(sep).map((c) => c.trim());
+    if (sep === ';') cols = cols.map((c) => c.replace(',', '.'));   // decimales con coma
+    if (i === 0 && cols.length === 7 && !isFinite(Number(cols[0]))) {
+      avisos.push('Se ignoró la primera fila porque parece un encabezado.');
+      return;
+    }
+    if (cols.length !== 7) { errores.push('Fila ' + (i + 1) + ': trae ' + cols.length + ' columnas y se esperaban 7.'); return; }
+    const n = cols.map((c) => (c === '' ? NaN : Number(c)));
+    if (n.slice(0, 6).some((x) => !isFinite(x))) { errores.push('Fila ' + (i + 1) + ': hay valores que no son números.'); return; }
+    if (!Number.isInteger(n[3]) || n[3] < 0) { errores.push('Fila ' + (i + 1) + ': el ID del pozo debe ser un número entero.'); return; }
+    if (!Number.isInteger(n[5]) || n[5] < 0) { errores.push('Fila ' + (i + 1) + ': la versión debe ser un número entero.'); return; }
+    if (!/^\d{4,}$/.test(cols[6])) { errores.push('Fila ' + (i + 1) + ': el código de plano "' + cols[6] + '" no es válido.'); return; }
+    filas.push({ fila: i + 1, este: n[0], norte: n[1], largo: n[2], id: n[3], cota: n[4], version: n[5], codigo: cols[6] });
+  });
+
+  const grupos = new Map();
+  for (const f of filas) {
+    if (!grupos.has(f.codigo)) grupos.set(f.codigo, []);
+    grupos.get(f.codigo).push(f);
+  }
+  const planos = [];
+  for (const [codigo, fs] of grupos) {
+    const versiones = [...new Set(fs.map((f) => f.version))];
+    if (versiones.length > 1) { errores.push('El plano ' + codigo + ' trae más de una versión (' + versiones.join(', ') + ').'); continue; }
+    const vistos = new Set();
+    const dup = [];
+    for (const f of fs) { if (vistos.has(f.id)) dup.push(f.id); vistos.add(f.id); }
+    if (dup.length) { errores.push('El plano ' + codigo + ' repite pozos: ' + listaIds([...new Set(dup)], 10) + '.'); continue; }
+    planos.push({
+      id: codigo, banco: codigo.slice(0, 3), nombre: codigo.slice(3), version: versiones[0],
+      pozos: fs.map((f) => ({ id: f.id, este: f.este, norte: f.norte, largo: f.largo, cota: f.cota }))
+    });
+  }
+  return { planos, errores, avisos, filas: filas.length };
+}
+
+/* ---------------------------------------------------------------------
+   Datos: normalización, planos y marcas
+   --------------------------------------------------------------------- */
+function normPozos(arr) {
+  return (arr || []).map((p) => ({
+    id: p.id, e: Number(p.e), n: Number(p.n),
+    l: p.l == null ? null : Number(p.l), c: p.c == null ? null : Number(p.c), v: p.v !== false
+  }));
+}
+function normMarcas(arr) {
+  const m = new Map();
+  for (const x of arr || []) m.set(x.w + '|' + x.a, { s: x.s, t: x.t });
+  return m;
+}
+function setCache(raw) {
+  const c = {
+    ahora: raw.ahora, areas: raw.areas || [], estados: raw.estados || [],
+    planos: raw.planos || [], tronados: raw.tronados || [], pozos: {}, marcas: {}, estadoPorId: {}
+  };
+  for (const e of c.estados) c.estadoPorId[e.id] = e;
+  const pz = {};
+  for (const p of raw.pozos || []) { if (!pz[p.p]) pz[p.p] = []; pz[p.p].push(p); }
+  for (const id of Object.keys(pz)) c.pozos[id] = normPozos(pz[id].map((p) => ({ id: p.id, e: p.e, n: p.n, l: p.l, c: p.c, v: p.v })));
+  const mk = {};
+  for (const m of raw.marcas || []) { if (!mk[m.p]) mk[m.p] = []; mk[m.p].push(m); }
+  for (const id of Object.keys(mk)) c.marcas[id] = normMarcas(mk[id]);
+  S.cache = c;
+}
+function normArchivado(raw) {
+  return { plano: raw.plano, pozos: normPozos(raw.pozos), marcas: normMarcas(raw.marcas) };
+}
+
+function datosPlano() {
+  if (S.archivado) return S.archivados[S.planoId] || null;
+  if (!S.cache) return null;
+  const pl = S.cache.planos.find((p) => p.id === S.planoId);
+  if (!pl) return null;
+  return { plano: pl, pozos: S.cache.pozos[pl.id] || [], marcas: S.cache.marcas[pl.id] || new Map() };
+}
+function ensurePlano() {
+  if (S.archivado && S.archivados[S.planoId]) return;
+  S.archivado = false;
+  if (!S.cache) return;
+  if (!S.cache.planos.some((p) => p.id === S.planoId)) S.planoId = S.cache.planos.length ? S.cache.planos[0].id : null;
+}
+
+function rebuildPend() {
+  S.pend = new Map();
+  for (const it of S.queue) S.pend.set(keyOf(it.p, it.w, it.a), it);
+}
+function enqueue(it) {
+  const k = keyOf(it.p, it.w, it.a);
+  const old = S.pend.get(k);
+  if (old) { const i = S.queue.indexOf(old); if (i >= 0) S.queue.splice(i, 1); }
+  S.queue.push(it);
+  S.pend.set(k, it);
+}
+const persistQueue = () => Store.set('queue', S.queue);
+
+// Marca efectiva de un pozo en una capa: lo pendiente en el celular pisa lo del servidor.
+function marcaDe(datos, wid, area) {
+  if (!S.archivado) {
+    const p = S.pend.get(keyOf(datos.plano.id, wid, area));
+    if (p) return { s: p.s, t: p.t, pend: true };
+  }
+  const m = datos.marcas.get(wid + '|' + area);
+  return m ? { s: m.s, t: m.t } : null;
+}
+const estadoDe = (s) => (S.cache && S.cache.estadoPorId[s]) || null;
+const colorDe = (s) => { const e = estadoDe(s); return e ? e.color : COLOR_SIN_MARCA; };
+function estadosDeArea(area) {
+  return S.cache ? S.cache.estados.filter((e) => e.area === area).sort((a, b) => a.orden - b.orden || a.id - b.id) : [];
+}
+function contar(datos, area) {
+  const out = { sin: 0, por: {} };
+  for (const p of datos.pozos) {
+    const m = marcaDe(datos, p.id, area);
+    if (!m || m.s == null) out.sin++; else out.por[m.s] = (out.por[m.s] || 0) + 1;
+  }
+  return out;
+}
+
+function canPaint() {
+  const a = S.session && S.session.area;
+  if (!a || S.archivado) return false;
+  if (PINTAN.indexOf(S.view) < 0) return false;
+  return a === 'admin' || a === S.view;
+}
+const brushValue = () => (S.brush === 'borrar' ? null : S.brush);
+
+// Aplica un estado (o borra la marca) a varios pozos. Devuelve cuántos cambiaron.
+function applyToWells(ids, estadoId) {
+  if (!canPaint()) return 0;
+  const datos = datosPlano();
+  if (!datos) return 0;
+  const t = Date.now();
+  const antes = [];
+  let n = 0;
+  for (const w of ids) {
+    const prev = marcaDe(datos, w, S.view);
+    const prevS = prev ? prev.s : null;
+    if (prevS === estadoId) continue;
+    antes.push({ w, s: prevS });
+    enqueue({ p: datos.plano.id, w, a: S.view, s: estadoId, t, by: S.session.area });
+    n++;
+  }
+  if (n) {
+    S.undo = { planoId: datos.plano.id, area: S.view, items: antes };
+    persistQueue();
+    if (HAS_DOM) { renderDock(); renderSync(); requestDraw(); }
+    flushSoon();
+  }
+  return n;
+}
+function undoLast() {
+  const u = S.undo;
+  if (!u || !canPaint() || u.planoId !== S.planoId || u.area !== S.view) return 0;
+  const t = Date.now();
+  for (const it of u.items) enqueue({ p: u.planoId, w: it.w, a: u.area, s: it.s, t, by: S.session.area });
+  S.undo = null;
+  persistQueue();
+  if (HAS_DOM) { renderDock(); renderSync(); requestDraw(); }
+  flushSoon();
+  return u.items.length;
+}
+
+/* ---------------------------------------------------------------------
+   Sincronización
+   --------------------------------------------------------------------- */
+let flushTimer = null;
+function flushSoon() {
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => { sync(); }, 1500);
+}
+
+function quitarDeCola(items) {
+  const set = new Set(items);
+  S.queue = S.queue.filter((i) => !set.has(i));
+  for (const it of items) {
+    const k = keyOf(it.p, it.w, it.a);
+    if (S.pend.get(k) === it) S.pend.delete(k);
+  }
+}
+
+// Envía las marcas pendientes, agrupadas por la sesión con que se hicieron.
+async function flushQueue() {
+  const areas = [...new Set(S.queue.map((i) => i.by))];
+  let vencida = null;
+  let omitidas = 0;
+  for (const area of areas) {
+    const ses = S.sessions[area];
+    if (!ses) continue;
+    const items = S.queue.filter((i) => i.by === area);
+    for (let i = 0; i < items.length; i += 400) {
+      const chunk = items.slice(i, i + 400);
+      try {
+        const res = await rpc('aplicar_marcas', {
+          p_token: ses.token,
+          p_marcas: chunk.map((x) => ({ p: x.p, w: x.w, a: x.a, s: x.s, t: x.t }))
+        });
+        quitarDeCola(chunk);
+        omitidas += (res && res.omitidas) || 0;
+        await persistQueue();
+      } catch (e) {
+        if (e.sesion) { vencida = area; break; }
+        throw e;
+      }
+    }
+  }
+  if (omitidas && HAS_DOM) {
+    toast(omitidas + ' marca(s) no se aplicaron: la opción fue desactivada, el plano ya está tronado o hay un cambio más reciente.', 6000);
+  }
+  if (vencida) {
+    const e = new Error('La sesión de ' + nombreArea(vencida) + ' venció. Entra de nuevo con la clave para enviar las marcas pendientes.');
+    e.sesion = true;
+    throw e;
+  }
+}
+
+async function pullAll() {
+  const previos = {};
+  if (S.cache) for (const p of S.cache.planos) previos[p.id] = p;
+  const raw = await rpc('bajar_todo', { p_token: S.session.token });
+  setCache(raw);
+  await Store.set('cache', raw);
+  ensurePlano();
+  const avisos = [];
+  for (const p of S.cache.planos) {
+    const a = previos[p.id];
+    if (a && p.version > a.version) {
+      avisos.push('El plano ' + p.nombre + ' se actualizó a la versión ' + p.version +
+        (p.faltantes ? ' (' + p.faltantes + ' pozo(s) ya no vienen en esta versión)' : '') + '.');
+    }
+  }
+  if (avisos.length && HAS_DOM) toast(avisos.join(' '), 7000);
+}
+
+async function sync() {
+  if (S.syncing) { S.syncAgain = true; return; }
+  S.syncing = true;
+  if (HAS_DOM) renderSync();
+  try {
+    await flushQueue();
+    if (S.session) {
+      await pullAll();
+      S.lastSync = Date.now();
+    }
+    S.offline = false;
+    S.error = null;
+  } catch (e) {
+    if (e.red) S.offline = true;
+    else if (e.sesion) { S.error = e.message && e.message !== 'SESION_INVALIDA' ? e.message : 'La sesión venció. Cierra sesión y entra de nuevo con la clave.'; }
+    else S.error = e.message;
+  } finally {
+    S.syncing = false;
+    if (HAS_DOM && S.screen === 'app') refreshAll();
+    if (S.syncAgain) { S.syncAgain = false; sync(); }
+  }
+}
+
+/* ---------------------------------------------------------------------
+   Entrada con clave (en línea contra el servidor; sin internet, contra la copia local)
+   --------------------------------------------------------------------- */
+function randHex() {
+  let out = '';
+  try {
+    const a = root.crypto.getRandomValues(new Uint8Array(8));
+    for (const b of a) out += b.toString(16).padStart(2, '0');
+  } catch (e) { out = String(Math.random()).slice(2) + String(Date.now()); }
+  return out;
+}
+async function hashPin(area, pin, salt) {
+  const data = new TextEncoder().encode(salt + '|' + area + '|' + pin);
+  if (root.crypto && root.crypto.subtle) {
+    const buf = await root.crypto.subtle.digest('SHA-256', data);
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  let h = 5381;
+  for (const b of data) h = ((h << 5) + h + b) | 0;
+  return 'x' + (h >>> 0).toString(16);
+}
+
+async function activarSesion(area) {
+  S.session = Object.assign({ area }, S.sessions[area]);
+  await Store.set('active', area);
+  S.view = PINTAN.indexOf(area) >= 0 ? area : (PINTAN.indexOf(S.view) >= 0 ? S.view : 'geologia');
+  S.brush = undefined;
+  S.sel.clear();
+  S.undo = null;
+  S.fitKey = null;
+}
+
+async function tryLogin(area, pin) {
+  try {
+    const r = await rpc('login', { p_area: area, p_pin: pin });
+    if (!r || !r.ok) return { ok: false, error: (r && r.error) || 'No se pudo entrar', restantes: r && r.restantes };
+    S.sessions[area] = { token: r.token, nombre: r.nombre, expira: r.expira };
+    const salt = randHex();
+    S.pinChecks[area] = { salt, hash: await hashPin(area, pin, salt) };
+    await Promise.all([Store.set('sessions', S.sessions), Store.set('pinChecks', S.pinChecks)]);
+    await activarSesion(area);
+    return { ok: true };
+  } catch (e) {
+    if (!e.red) return { ok: false, error: e.message };
+    const chk = S.pinChecks[area];
+    const ses = S.sessions[area];
+    if (chk && ses && ses.expira > Date.now()) {
+      if ((await hashPin(area, pin, chk.salt)) === chk.hash) {
+        await activarSesion(area);
+        return { ok: true, offline: true };
+      }
+      return { ok: false, error: 'Clave incorrecta' };
+    }
+    return { ok: false, error: 'Sin conexión. La primera vez en este equipo hay que entrar con internet.' };
+  }
+}
+
+async function logout() {
+  const area = S.session && S.session.area;
+  const pendientes = S.queue.filter((i) => i.by === area).length;
+  if (area && !pendientes && S.sessions[area]) {
+    const token = S.sessions[area].token;
+    delete S.sessions[area];
+    delete S.pinChecks[area];
+    await Store.set('sessions', S.sessions);
+    await Store.set('pinChecks', S.pinChecks);
+    rpc('cerrar_sesion', { p_token: token }).catch(() => {});
+  }
+  S.session = null;
+  await Store.set('active', null);
+  if (HAS_DOM) {
+    renderHome();
+    if (pendientes) toast('Quedan ' + pendientes + ' marcas por enviar; se enviarán solas cuando haya internet.', 5000);
+  }
+}
+
+/* ---------------------------------------------------------------------
+   Geometría del plano
+   --------------------------------------------------------------------- */
+function buildGeo(pozos) {
+  if (!pozos.length) return null;
+  let minE = Infinity, minN = Infinity, maxE = -Infinity, maxN = -Infinity;
+  for (const p of pozos) {
+    if (p.e < minE) minE = p.e; if (p.e > maxE) maxE = p.e;
+    if (p.n < minN) minN = p.n; if (p.n > maxN) maxN = p.n;
+  }
+  const pts = pozos.map((p) => ({ id: p.id, x: p.e - minE, y: p.n - minN, l: p.l, c: p.c, v: p.v !== false }));
+  return { pts, minE, minN, w: maxE - minE, h: maxN - minN, byId: new Map(pts.map((p) => [p.id, p])) };
+}
+function geoDe(datos) {
+  if (!datos) return null;
+  let g = geoCache.get(datos.pozos);
+  if (g === undefined) { g = buildGeo(datos.pozos); geoCache.set(datos.pozos, g); }
+  return g;
+}
+function fitView(geo, W, H, pad) {
+  pad = pad == null ? 28 : pad;
+  const w = Math.max(geo.w, 1), h = Math.max(geo.h, 1);
+  const s = Math.max(0.01, Math.min((W - 2 * pad) / w, (H - 2 * pad) / h));
+  return { s, fit: s, tx: (W - geo.w * s) / 2, ty: (H + geo.h * s) / 2 };
+}
+const toScreen = (vp, x, y) => [x * vp.s + vp.tx, vp.ty - y * vp.s];
+function hitTest(geo, vp, sx, sy, maxD) {
+  maxD = maxD || HIT_PX;
+  let best = null, bd = maxD * maxD;
+  for (const p of geo.pts) {
+    const q = toScreen(vp, p.x, p.y);
+    const d = (q[0] - sx) * (q[0] - sx) + (q[1] - sy) * (q[1] - sy);
+    if (d <= bd) { bd = d; best = p; }
+  }
+  return best;
+}
+function inRect(geo, vp, r) {
+  const x0 = Math.min(r.x0, r.x1), x1 = Math.max(r.x0, r.x1);
+  const y0 = Math.min(r.y0, r.y1), y1 = Math.max(r.y0, r.y1);
+  const ids = [];
+  for (const p of geo.pts) {
+    const q = toScreen(vp, p.x, p.y);
+    if (q[0] >= x0 && q[0] <= x1 && q[1] >= y0 && q[1] <= y1) ids.push(p.id);
+  }
+  return ids;
+}
+function zoomAt(cx, cy, f) {
+  const vp = S.vp;
+  const s2 = clamp(vp.s * f, vp.fit * 0.4, Math.min(vp.fit * 90, 400));
+  const k = s2 / vp.s;
+  vp.tx = cx - (cx - vp.tx) * k;
+  vp.ty = cy - (cy - vp.ty) * k;
+  vp.s = s2;
+}
+
+/* =====================================================================
+   INTERFAZ  (solo se ejecuta en el navegador)
+   ===================================================================== */
+let app = null;
+let drawPending = false;
+
+function toast(msg, ms) {
+  if (!HAS_DOM) return;
+  const t = $('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('on'), ms || 2400);
+}
+
+function saveUi() {
+  Store.set('ui', { view: S.view, planoId: S.planoId, archivado: S.archivado });
+}
+
+/* ---------------- Portada ---------------- */
+function renderHome() {
+  S.screen = 'home';
+  const pend = S.queue.length;
+  app.innerHTML =
+    '<div class="home">' +
+      '<div class="logo">⛏️</div><h1>TRONADURA</h1>' +
+      '<p class="sub">Selecciona tu área para ingresar</p>' +
+      (configurado() ? '' : '<div class="warn">Falta configurar <b>config.js</b> con la dirección y la clave pública de Supabase.</div>') +
+      '<div class="tiles">' +
+        AREAS.map((a) => '<button class="tile' + (a.id === 'admin' ? ' wide' : '') + '" data-act="area" data-area="' + a.id + '">' +
+          '<span class="ico">' + a.icono + '</span><b>' + esc(a.nombre) + '</b></button>').join('') +
+      '</div>' +
+      '<div class="foot">' + VERSION_APP + ' · funciona sin conexión' + (pend ? ' · ' + pend + ' marca(s) por enviar' : '') + '</div>' +
+    '</div>';
+}
+
+/* ---------------- Teclado de clave ---------------- */
+function renderPin(msg, error) {
+  S.screen = 'pin';
+  const a = AREAS.find((x) => x.id === S.pinArea);
+  const dots = [0, 1, 2, 3].map((i) => '<i class="' + (i < S.pinBuf.length ? 'on' : '') + '"></i>').join('');
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'x', '0', '<'].map((k) => {
+    if (k === 'x') return '<button class="key ghost" data-act="pincancel">Volver</button>';
+    if (k === '<') return '<button class="key ghost" data-act="pinback" aria-label="Borrar">⌫</button>';
+    return '<button class="key" data-act="pinkey" data-k="' + k + '">' + k + '</button>';
+  }).join('');
+  app.innerHTML =
+    '<div class="pin">' +
+      '<div class="logo">' + a.icono + '</div><h2>' + esc(a.nombre) + '</h2>' +
+      '<p class="sub">Ingresa tu clave de 4 dígitos</p>' +
+      '<div class="dots' + (error ? ' bad' : '') + '">' + dots + '</div>' +
+      '<p class="pinmsg' + (error ? ' err' : '') + '">' + esc(msg || '') + '</p>' +
+      '<div class="keys">' + keys + '</div>' +
+    '</div>';
+}
+async function pinPress(k) {
+  if (S.pinBusy || S.pinBuf.length >= 4) return;
+  S.pinBuf += k;
+  if (S.pinBuf.length < 4) return renderPin();
+  S.pinBusy = true;
+  renderPin('Verificando…');
+  const r = await tryLogin(S.pinArea, S.pinBuf);
+  S.pinBusy = false;
+  S.pinBuf = '';
+  if (r.ok) {
+    renderApp();
+    if (r.offline) toast('Entraste sin conexión. Las marcas se enviarán cuando vuelva internet.', 4000);
+    sync();
+  } else {
+    renderPin(r.error + (r.restantes != null && r.restantes > 0 ? ' · te quedan ' + r.restantes + ' intento(s)' : ''), true);
+  }
+}
+
+/* ---------------- Pantalla principal ---------------- */
+function renderApp() {
+  S.screen = 'app';
+  app.innerHTML =
+    '<div class="shell">' +
+      '<header class="top">' +
+        '<button class="ib" data-act="menu" aria-label="Menú">☰</button>' +
+        '<div class="who"><b id="who"></b><small id="whoSub"></small></div>' +
+        '<select id="selPlano" aria-label="Plano"></select>' +
+        '<button id="sync" class="sync" data-act="sync"></button>' +
+      '</header>' +
+      '<nav id="tabs" class="tabs"></nav>' +
+      '<main class="stage" id="stage">' +
+        '<canvas id="cv"></canvas>' +
+        '<div id="hint" class="hint"></div>' +
+        '<div id="info" class="info" hidden></div>' +
+        '<div class="zoom"><button data-act="zin" aria-label="Acercar">＋</button><button data-act="zout" aria-label="Alejar">－</button><button data-act="zfit" aria-label="Ver todo">⤢</button></div>' +
+      '</main>' +
+      '<footer class="dock" id="dock"></footer>' +
+    '</div>';
+  $('selPlano').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (!v) return;
+    S.archivado = v.charAt(0) === 'a';
+    S.planoId = v.slice(2);
+    S.sel.clear(); S.undo = null; S.fitKey = null; S.userMoved = false;
+    saveUi();
+    refreshAll();
+  });
+  bindCanvas($('cv'));
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { resizeCanvas(); requestDraw(); }).observe($('stage'));
+  S.fitKey = null;
+  S.userMoved = false;
+  refreshAll();
+}
+
+function refreshAll() {
+  if (S.screen !== 'app') return;
+  renderTop(); renderTabs(); renderDock(); renderSync();
+  resizeCanvas();
+  fitIfNeeded();
+  renderHint();
+  requestDraw();
+}
+
+function renderTop() {
+  $('who').textContent = nombreArea(S.session.area);
+  $('whoSub').textContent = canPaint() ? 'Editando' : 'Solo vista';
+  const sel = $('selPlano');
+  let opts = '';
+  const planos = S.cache ? S.cache.planos : [];
+  for (const p of planos) {
+    opts += '<option value="v:' + esc(p.id) + '"' + (!S.archivado && p.id === S.planoId ? ' selected' : '') + '>' +
+      esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · v' + p.version + '</option>';
+  }
+  if (S.archivado && S.archivados[S.planoId]) {
+    const pl = S.archivados[S.planoId].plano;
+    opts += '<option value="a:' + esc(pl.id) + '" selected>' + esc(pl.nombre) + ' · tronado</option>';
+  }
+  if (!opts) opts = '<option value="">Sin planos</option>';
+  sel.innerHTML = opts;
+}
+
+function renderTabs() {
+  $('tabs').innerHTML = PINTAN.map((a) =>
+    '<button class="tab' + (a === S.view ? ' on' : '') + '" data-act="tab" data-v="' + a + '">' + esc(nombreArea(a)) + '</button>').join('');
+}
+
+function renderSync() {
+  const b = $('sync');
+  if (!b) return;
+  const pend = S.queue.length;
+  let txt, cls;
+  if (S.syncing) { txt = 'Sincronizando…'; cls = 'busy'; }
+  else if (S.error) { txt = '⚠ ' + (S.error.length > 28 ? 'Error al sincronizar' : S.error); cls = 'bad'; }
+  else if (S.offline) { txt = 'Sin conexión' + (pend ? ' · ' + pend + ' por enviar' : ''); cls = 'off'; }
+  else if (pend) { txt = pend + ' por enviar'; cls = 'off'; }
+  else if (S.lastSync) { txt = '✓ ' + fmtHora(S.lastSync); cls = 'ok'; }
+  else { txt = 'Sincronizar'; cls = 'off'; }
+  b.className = 'sync ' + cls;
+  b.textContent = txt;
+  b.title = S.error || '';
+}
+
+function renderHint() {
+  const h = $('hint');
+  if (!h) return;
+  const d = datosPlano();
+  let t = '';
+  if (!d) t = '';
+  else if (canPaint()) {
+    if (S.brush === undefined) t = 'Elige una opción abajo para pintar';
+    else if (S.mode === 'area') t = 'Arrastra para dibujar un recuadro';
+    else if (S.mode === 'varios') t = 'Toca pozos para seleccionarlos y luego aplica';
+  }
+  h.textContent = t;
+  h.style.display = t ? 'block' : 'none';
+}
+
+function chip(color, nombre, n, attrs, on, dis) {
+  return '<button class="chip' + (on ? ' on' : '') + (dis ? ' dis' : '') + '" ' + attrs + '><i style="background:' + color + '"></i>' +
+    esc(nombre) + ' <em>' + n + '</em></button>';
+}
+
+function renderDock() {
+  const d = $('dock');
+  if (!d) return;
+  const datos = datosPlano();
+  if (!datos) {
+    d.innerHTML = '<div class="banner">' + (S.cache ? 'No hay planos vigentes. Geomensura debe cargar uno.' :
+      'Aún no hay datos en este equipo. Conéctate a internet para descargar los planos.') + '</div>';
+    return;
+  }
+  let html = '';
+  const falt = S.archivado ? 0 : (datos.plano.faltantes || 0);
+  if (falt) html += '<div class="banner warn">⚠ ' + falt + ' pozo(s) ya no vienen en la última versión del plano. Se conservaron con su avance.</div>';
+
+  const cnt = contar(datos, S.view);
+  const estados = estadosDeArea(S.view);
+  const paint = canPaint();
+
+  if (S.archivado) {
+    html += '<div class="banner">Plano tronado · solo vista</div>';
+  } else if (!paint) {
+    const a = S.session.area;
+    html += '<div class="banner">' + (PINTAN.indexOf(a) >= 0 || a === 'admin'
+      ? 'Estás viendo ' + esc(nombreArea(S.view)) + ' en modo lectura.'
+      : esc(nombreArea(a)) + ' no marca avance. Usa ☰ para cargar planos.') + '</div>';
+  } else {
+    html += '<div class="modes">' +
+      ['punto:Punto a punto', 'area:Por área', 'varios:Varios puntos'].map((m) => {
+        const p = m.split(':');
+        return '<button class="mode' + (S.mode === p[0] ? ' on' : '') + '" data-act="mode" data-m="' + p[0] + '">' + p[1] + '</button>';
+      }).join('') +
+      '<button class="mode undo" data-act="undo"' + (S.undo ? '' : ' disabled') + '>↶ Deshacer</button></div>';
+    if (S.mode === 'varios') {
+      html += '<div class="selbar"><span>' + S.sel.size + ' seleccionado(s)</span>' +
+        '<button class="btn" data-act="applysel"' + (S.sel.size ? '' : ' disabled') + '>Aplicar</button>' +
+        '<button class="btn ghost" data-act="clearsel"' + (S.sel.size ? '' : ' disabled') + '>Limpiar</button></div>';
+    }
+  }
+
+  html += '<div class="chips">';
+  if (paint) {
+    html += chip(COLOR_SIN_MARCA, 'Sin marca', cnt.sin, 'data-act="brush" data-b="borrar"', S.brush === 'borrar');
+    for (const e of estados) {
+      if (e.activo) html += chip(e.color, e.nombre, cnt.por[e.id] || 0, 'data-act="brush" data-b="' + e.id + '"', S.brush === e.id);
+      else if (cnt.por[e.id]) html += chip(e.color, e.nombre + ' (inactiva)', cnt.por[e.id], 'disabled', false, true);
+    }
+  } else {
+    html += chip(COLOR_SIN_MARCA, 'Sin marca', cnt.sin, 'disabled', false, true);
+    for (const e of estados) if (e.activo || cnt.por[e.id]) html += chip(e.color, e.nombre, cnt.por[e.id] || 0, 'disabled', false, true);
+  }
+  html += '</div>';
+  d.innerHTML = html;
+}
+
+/* ---------------- Lienzo ---------------- */
+function requestDraw() {
+  if (!HAS_DOM || drawPending) return;
+  drawPending = true;
+  requestAnimationFrame(() => { drawPending = false; draw(); });
+}
+function resizeCanvas() {
+  const cv = $('cv');
+  if (!cv) return;
+  const dpr = root.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    if (!S.userMoved) S.fitKey = null;
+    fitIfNeeded();
+  }
+}
+function fitIfNeeded() {
+  const cv = $('cv');
+  if (!cv || !cv.clientWidth) return;
+  const key = (S.archivado ? 'a:' : 'v:') + S.planoId;
+  if (S.fitKey === key) return;
+  const g = geoDe(datosPlano());
+  if (!g) return;
+  S.vp = fitView(g, cv.clientWidth, cv.clientHeight);
+  S.fitKey = key;
+}
+function refit() {
+  S.fitKey = null; S.userMoved = false;
+  fitIfNeeded(); requestDraw();
+}
+
+function niceLen(maxM) {
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+  let best = steps[0];
+  for (const s of steps) if (s <= maxM) best = s;
+  return best;
+}
+
+function draw() {
+  const cv = $('cv');
+  if (!cv || S.screen !== 'app') return;
+  const ctx = cv.getContext('2d');
+  const dpr = root.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const datos = datosPlano();
+  const geo = geoDe(datos);
+  if (!geo) {
+    ctx.fillStyle = '#8b93a3'; ctx.font = '14px system-ui,sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(S.cache ? 'No hay planos vigentes' : 'Sin datos todavía', W / 2, H / 2);
+    return;
+  }
+  const vp = S.vp;
+  const r = clamp(vp.s * 1.1, 4, 14);
+  const conEtiqueta = vp.s > 4.4;
+  ctx.font = clamp(r * 1.15, 9, 12) + 'px system-ui,sans-serif';
+  ctx.textAlign = 'center';
+  for (const p of geo.pts) {
+    const q = toScreen(vp, p.x, p.y);
+    if (q[0] < -20 || q[0] > W + 20 || q[1] < -20 || q[1] > H + 20) continue;
+    const m = marcaDe(datos, p.id, S.view);
+    ctx.beginPath();
+    ctx.arc(q[0], q[1], r, 0, Math.PI * 2);
+    ctx.fillStyle = m && m.s != null ? colorDe(m.s) : COLOR_SIN_MARCA;
+    ctx.fill();
+    if (!p.v) {   // ya no viene en la última versión del plano
+      ctx.setLineDash([3, 3]); ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 3, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+    }
+    if (m && m.pend) {   // marca todavía no enviada
+      ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 0.5, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (S.sel.has(p.id)) {
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 3, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (conEtiqueta) { ctx.fillStyle = 'rgba(232,234,240,.85)'; ctx.fillText(p.id, q[0], q[1] + r + 11); }
+  }
+  if (S.rect) {
+    const x = Math.min(S.rect.x0, S.rect.x1), y = Math.min(S.rect.y0, S.rect.y1);
+    const w = Math.abs(S.rect.x1 - S.rect.x0), h = Math.abs(S.rect.y1 - S.rect.y0);
+    ctx.fillStyle = 'rgba(79,124,255,.18)'; ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#4f7cff'; ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]); ctx.strokeRect(x, y, w, h); ctx.setLineDash([]);
+  }
+  // escala y norte
+  const len = niceLen(Math.min(120 / vp.s, 500));
+  const px = len * vp.s;
+  const bx = 12, by = H - 14;
+  ctx.strokeStyle = '#e8eaf0'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(bx, by - 4); ctx.lineTo(bx, by); ctx.lineTo(bx + px, by); ctx.lineTo(bx + px, by - 4); ctx.stroke();
+  ctx.fillStyle = '#e8eaf0'; ctx.font = '11px system-ui,sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(len + ' m', bx, by - 8);
+  ctx.textAlign = 'right'; ctx.fillText('N ↑', W - 12, 20);
+}
+
+function showInfo(p) {
+  const datos = datosPlano();
+  const i = $('info');
+  if (!datos || !i) return;
+  const lineas = PINTAN.map((a) => {
+    const m = marcaDe(datos, p.id, a);
+    const e = m && m.s != null ? estadoDe(m.s) : null;
+    return '<div class="row"><i style="background:' + (e ? e.color : COLOR_SIN_MARCA) + '"></i><span>' + esc(nombreArea(a)) + '</span><b>' +
+      esc(e ? e.nombre : 'Sin marca') + '</b><small>' + (m && m.t ? fmtHora(m.t) + (m.pend ? ' · sin enviar' : '') : '') + '</small></div>';
+  }).join('');
+  i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
+    '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
+    (p.v ? '' : ' · <span class="amb">ya no viene en la última versión</span>') + '</p>' + lineas;
+  i.hidden = false;
+}
+function hideInfo() { const i = $('info'); if (i) i.hidden = true; }
+
+function onTap(x, y) {
+  const geo = geoDe(datosPlano());
+  if (!geo) return;
+  const hit = hitTest(geo, S.vp, x, y);
+  if (!hit) { hideInfo(); return; }
+  if (!canPaint() || S.mode === 'area') { showInfo(hit); return; }
+  hideInfo();
+  if (S.mode === 'varios') {
+    if (S.sel.has(hit.id)) S.sel.delete(hit.id); else S.sel.add(hit.id);
+    renderDock(); requestDraw();
+    return;
+  }
+  if (S.brush === undefined) { toast('Elige primero una opción de pintado abajo.'); return; }
+  const n = applyToWells([hit.id], brushValue());
+  const e = S.brush === 'borrar' ? null : estadoDe(S.brush);
+  toast('Pozo ' + hit.id + ' · ' + (e ? e.nombre : 'sin marca') + (n ? '' : ' (sin cambios)'), 1100);
+}
+function finishRect() {
+  const r = S.rect;
+  S.rect = null;
+  if (!r) return;
+  const geo = geoDe(datosPlano());
+  if (!geo) return;
+  if (S.brush === undefined) { toast('Elige primero una opción de pintado abajo.'); return; }
+  const ids = inRect(geo, S.vp, r);
+  if (!ids.length) { toast('No hay pozos dentro del recuadro.'); return; }
+  const n = applyToWells(ids, brushValue());
+  const e = S.brush === 'borrar' ? null : estadoDe(S.brush);
+  toast(n + ' de ' + ids.length + ' pozo(s) → ' + (e ? e.nombre : 'sin marca'), 1800);
+}
+
+function bindCanvas(cv) {
+  const ptr = new Map();
+  let g = null;
+  const pos = (e) => { const b = cv.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  const two = () => { const v = [...ptr.values()]; return { d: Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y) || 1, cx: (v[0].x + v[1].x) / 2, cy: (v[0].y + v[1].y) / 2 }; };
+
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const p = pos(e);
+    zoomAt(p[0], p[1], Math.exp(-e.deltaY * 0.0015));
+    S.userMoved = true; requestDraw();
+  }, { passive: false });
+
+  cv.addEventListener('pointerdown', (e) => {
+    try { cv.setPointerCapture(e.pointerId); } catch (_) { /* nada */ }
+    const p = pos(e);
+    ptr.set(e.pointerId, { x: p[0], y: p[1], x0: p[0], y0: p[1], pan: e.pointerType === 'mouse' && (e.button === 1 || e.button === 2 || e.shiftKey) });
+    if (ptr.size === 1) g = { mode: 'one', moved: false, noRect: false };
+    else if (ptr.size === 2) { const t = two(); g = { mode: 'two', moved: true, noRect: true, d: t.d, cx: t.cx, cy: t.cy }; S.rect = null; }
+    e.preventDefault();
+  });
+
+  cv.addEventListener('pointermove', (e) => {
+    const q = ptr.get(e.pointerId);
+    if (!q || !g) return;
+    const p = pos(e);
+    if (ptr.size >= 2 && g.mode === 'two') {
+      q.x = p[0]; q.y = p[1];
+      const t = two();
+      zoomAt(t.cx, t.cy, t.d / g.d);
+      S.vp.tx += t.cx - g.cx; S.vp.ty += t.cy - g.cy;
+      g.d = t.d; g.cx = t.cx; g.cy = t.cy;
+      S.userMoved = true; requestDraw();
+    } else if (ptr.size === 1) {
+      const dx = p[0] - q.x, dy = p[1] - q.y;
+      q.x = p[0]; q.y = p[1];
+      if (!g.moved && Math.hypot(p[0] - q.x0, p[1] - q.y0) > 8) g.moved = true;
+      if (g.moved) {
+        if (S.mode === 'area' && canPaint() && !q.pan && !g.noRect) S.rect = { x0: q.x0, y0: q.y0, x1: p[0], y1: p[1] };
+        else { S.vp.tx += dx; S.vp.ty += dy; S.userMoved = true; }
+        requestDraw();
+      }
+    }
+  });
+
+  const up = (e) => {
+    const q = ptr.get(e.pointerId);
+    if (!q) return;
+    ptr.delete(e.pointerId);
+    if (ptr.size === 0) {
+      if (g && g.mode === 'one') {
+        if (!g.moved && e.type === 'pointerup') onTap(q.x, q.y);
+        else if (S.rect) finishRect();
+      }
+      S.rect = null; g = null; requestDraw();
+    } else if (ptr.size === 1) {
+      g = { mode: 'one', moved: true, noRect: true };
+      const r = [...ptr.values()][0];
+      r.x0 = r.x; r.y0 = r.y;
+    }
+  };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+}
+
+/* ---------------- Paneles ---------------- */
+function openSheet(titulo, html, mount) {
+  closeSheet();
+  const el = document.createElement('div');
+  el.className = 'sheet';
+  el.id = 'sheet';
+  el.innerHTML = '<div class="sheet-card"><div class="sheet-head"><b>' + esc(titulo) + '</b><button class="ib" data-act="closesheet" aria-label="Cerrar">✕</button></div><div class="sheet-body">' + html + '</div></div>';
+  document.body.appendChild(el);
+  if (mount) mount(el);
+  return el;
+}
+function closeSheet() { const s = document.getElementById('sheet'); if (s) s.remove(); }
+
+async function needOnline(fn) {
+  try { return await fn(); } catch (e) {
+    if (e.red) toast('Esta acción necesita conexión a internet.', 3000);
+    else if (e.sesion) toast('La sesión venció. Cierra sesión y entra de nuevo.', 4000);
+    else toast(e.message || 'No se pudo completar la acción.', 4500);
+    return undefined;
+  }
+}
+
+function openMenu() {
+  const a = S.session.area;
+  const items = [['sync', '🔄', 'Sincronizar ahora']];
+  if (a === 'geomensura' || a === 'admin') items.push(['cargar', '📐', 'Cargar planos (CSV)']);
+  if ((a === 'tronadura' || a === 'admin') && datosPlano()) {
+    items.push(S.archivado ? ['reabrir', '↩️', 'Reabrir plano (volver a vigentes)'] : ['tronar', '💥', 'Marcar este plano como tronado']);
+  }
+  items.push(['tronados', '🗂️', 'Planos tronados']);
+  if (a === 'admin') items.push(['admin', '⚙️', 'Opciones, colores y claves']);
+  items.push(['logout', '🚪', 'Cerrar sesión']);
+  openSheet('Menú · ' + nombreArea(a),
+    '<div class="menu">' + items.map((i) => '<button class="mi" data-act="mi" data-m="' + i[0] + '"><span>' + i[1] + '</span>' + i[2] + '</button>').join('') + '</div>' +
+    '<p class="mut small">App ' + VERSION_APP + ' · ' + (S.queue.length ? S.queue.length + ' marca(s) por enviar' : 'todo enviado') + '</p>');
+}
+
+async function menuAction(m) {
+  closeSheet();
+  if (m === 'sync') { await sync(); if (!S.error && !S.offline) toast('Sincronizado.'); else if (S.offline) toast('Sin conexión.'); }
+  else if (m === 'cargar') openCargar();
+  else if (m === 'admin') openAdmin();
+  else if (m === 'tronados') openTronados();
+  else if (m === 'logout') logout();
+  else if (m === 'tronar' || m === 'reabrir') {
+    const d = datosPlano();
+    if (!d) return;
+    const tronar = m === 'tronar';
+    const nom = d.plano.nombre;
+    if (!confirm(tronar ? 'Marcar el plano ' + nom + ' como TRONADO?\nPasará a la carpeta de tronados y ya no se podrá pintar.' : 'Reabrir el plano ' + nom + ' como vigente?')) return;
+    if (S.queue.some((i) => i.p === d.plano.id)) { await sync(); }
+    const ok = await needOnline(async () => {
+      await rpc('marcar_tronado', { p_token: S.session.token, p_plano: d.plano.id, p_tronado: tronar });
+      return true;
+    });
+    if (ok) {
+      const id = d.plano.id;
+      delete S.archivados[id];
+      S.archivado = false;
+      if (tronar) S.planoId = null; else S.planoId = id;
+      S.fitKey = null; S.undo = null; S.sel.clear();
+      await sync();
+      toast(tronar ? 'Plano movido a tronados.' : 'Plano reabierto.');
+      refreshAll();
+    }
+  }
+}
+
+/* ---- Planos tronados ---- */
+function openTronados() {
+  const lista = S.cache ? S.cache.tronados : [];
+  openSheet('Planos tronados',
+    lista.length
+      ? '<div class="menu">' + lista.map((p) => '<button class="mi" data-act="abrirarch" data-id="' + esc(p.id) + '"><span>🗂️</span>' +
+          esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · v' + p.version +
+          '<small>' + (p.tronado ? 'Tronado ' + fmtHora(p.tronado) : '') + (S.archivados[p.id] ? ' · guardado en este equipo' : '') + '</small></button>').join('') + '</div>'
+      : '<p class="mut">Todavía no hay planos tronados.</p>');
+}
+async function abrirArchivado(id) {
+  closeSheet();
+  let ya = S.archivados[id];
+  if (!ya || !S.offline) {
+    const raw = await needOnline(() => rpc('bajar_plano', { p_token: S.session.token, p_plano: id }));
+    if (raw) {
+      S.archivados[id] = normArchivado(raw);
+      const plain = {};
+      for (const k of Object.keys(S.archivados)) {
+        const a = S.archivados[k];
+        plain[k] = { plano: a.plano, pozos: a.pozos.map((p) => ({ id: p.id, e: p.e, n: p.n, l: p.l, c: p.c, v: p.v })),
+                     marcas: [...a.marcas].map(([key, v]) => { const s = key.split('|'); return { w: Number(s[0]), a: s[1], s: v.s, t: v.t }; }) };
+      }
+      Store.set('archivados', plain);
+      ya = S.archivados[id];
+    }
+  }
+  if (!ya) { toast('Ese plano no está guardado en este equipo y no hay conexión.', 4000); return; }
+  S.archivado = true; S.planoId = id; S.fitKey = null; S.userMoved = false; S.sel.clear(); S.undo = null;
+  saveUi();
+  refreshAll();
+}
+
+/* ---- Geomensura: cargar planos ---- */
+function openCargar() {
+  let entradas = [];
+  const sh = openSheet('Cargar planos',
+    '<p class="mut">Sube el CSV de Geomensura (sin encabezados). Si el plano ya existe, se sube como versión nueva y el avance ya pintado se conserva.</p>' +
+    '<label class="file"><input id="csv" type="file" accept=".csv,.txt,text/csv,text/plain" multiple><span>📄 Elegir archivo(s)</span></label>' +
+    '<div id="prev"></div><h3>Planos vigentes</h3><div id="lista"></div>');
+
+  const pintarLista = () => {
+    const cont = sh.querySelector('#lista');
+    const pl = S.cache ? S.cache.planos : [];
+    cont.innerHTML = pl.length ? pl.map((p) =>
+      '<div class="card"><b>' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · v' + p.version + ' · ' + p.pozos + ' pozos' +
+      (p.faltantes ? '<div class="amb">⚠ ' + p.faltantes + ' pozo(s) ya no vienen en la última versión.</div>' +
+        '<button class="btn warn" data-act="delfalt" data-id="' + esc(p.id) + '">Revisar y eliminar</button>' : '') + '</div>').join('')
+      : '<p class="mut">Todavía no hay planos cargados.</p>';
+  };
+  pintarLista();
+
+  const pintarPrev = (resultados) => {
+    const cont = sh.querySelector('#prev');
+    let h = '';
+    const errores = [];
+    for (const en of entradas) {
+      if (en.errores.length) { h += '<div class="card bad"><b>' + esc(en.archivo) + '</b><br>' + en.errores.slice(0, 6).map(esc).join('<br>') + (en.errores.length > 6 ? '<br>…y ' + (en.errores.length - 6) + ' más' : '') + '</div>'; errores.push(en.archivo); }
+      for (const av of en.avisos) h += '<div class="card"><small class="mut">' + esc(en.archivo) + ': ' + esc(av) + '</small></div>';
+      for (const p of en.planos) {
+        const vig = S.cache && S.cache.planos.find((x) => x.id === p.id);
+        const tro = S.cache && S.cache.tronados.find((x) => x.id === p.id);
+        let estado = 'Plano nuevo.', bloqueado = false;
+        if (tro) { estado = 'Este plano ya está tronado: no admite versiones nuevas.'; bloqueado = true; }
+        else if (vig && p.version < vig.version) { estado = 'Ya existe la versión ' + vig.version + '. Esta es más antigua.'; bloqueado = true; }
+        else if (vig && p.version === vig.version) estado = 'Reemplaza la misma versión (' + vig.version + ').';
+        else if (vig) estado = 'Versión nueva: reemplaza la ' + vig.version + ' y conserva el avance.';
+        p._bloqueado = bloqueado;
+        h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Plano ' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · versión ' + p.version +
+          ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div></div>';
+        if (bloqueado) errores.push(en.archivo);
+      }
+    }
+    const todos = entradas.flatMap((e) => e.planos);
+    const ids = todos.map((p) => p.id);
+    if (new Set(ids).size !== ids.length) { h += '<div class="card bad">Hay un mismo plano en más de un archivo. Sube uno por vez.</div>'; errores.push('dup'); }
+    if (resultados) h += resultados;
+    else if (todos.length) h += '<button class="btn" data-act="subir"' + (errores.length ? ' disabled' : '') + '>Subir ' + todos.length + ' plano(s)</button>';
+    cont.innerHTML = h;
+  };
+
+  sh.querySelector('#csv').addEventListener('change', async (e) => {
+    entradas = [];
+    for (const f of e.target.files) {
+      let txt = '';
+      try { txt = await f.text(); } catch (_) { txt = ''; }
+      const r = parseCsv(txt);
+      entradas.push({ archivo: f.name, planos: r.planos, errores: r.errores, avisos: r.avisos });
+    }
+    pintarPrev();
+  });
+
+  sh.addEventListener('click', async (ev) => {
+    const b = ev.target.closest('[data-act]');
+    if (!b) return;
+    if (b.dataset.act === 'subir') {
+      b.disabled = true; b.textContent = 'Subiendo…';
+      const todos = entradas.flatMap((x) => x.planos).sort((a, c) => a.version - c.version);
+      let res = '';
+      for (const p of todos) {
+        try {
+          const r = await rpc('cargar_plano', {
+            p_token: S.session.token,
+            p_plano: { id: p.id, nombre: p.nombre, banco: p.banco, version: p.version },
+            p_pozos: p.pozos
+          });
+          res += '<div class="card ok"><b>✓ Plano ' + esc(p.nombre) + ' v' + p.version + '</b> subido (' + r.total + ' pozos).' +
+            '<div>' + (r.primera_vez ? 'Plano nuevo: todos los pozos parten sin marca.' :
+              r.nuevos + ' pozo(s) nuevo(s) entran sin marca.') + '</div>' +
+            (r.movidos ? '<div class="amb">↔ ' + r.movidos + ' pozo(s) cambiaron de coordenadas y conservan su estado: ' + esc(listaIds(r.ids_movidos)) + '.</div>' : '') +
+            (r.faltantes ? '<div class="amb">⚠ ' + r.faltantes + ' pozo(s) ya no vienen en esta versión (se conservan con su avance): ' + esc(listaIds(r.ids_faltantes)) + '.</div>' : '') +
+            '</div>';
+        } catch (err) {
+          res += '<div class="card bad"><b>✗ Plano ' + esc(p.nombre) + ' v' + p.version + '</b><br>' + esc(err.red ? 'Sin conexión. No se subió.' : err.message) + '</div>';
+        }
+      }
+      entradas = [];
+      await sync();
+      pintarPrev(res);
+      pintarLista();
+    } else if (b.dataset.act === 'delfalt') {
+      const id = b.dataset.id;
+      const d = S.cache && S.cache.pozos[id];
+      const ids = d ? d.filter((p) => !p.v).map((p) => p.id) : [];
+      if (!ids.length) return;
+      if (!confirm('Se eliminarán ' + ids.length + ' pozo(s) del plano, con su avance:\n' + listaIds(ids, 25) + '\n\nEsto no se puede deshacer. ¿Continuar?')) return;
+      const n = await needOnline(() => rpc('eliminar_pozos', { p_token: S.session.token, p_plano: id, p_ids: ids }));
+      if (n != null) { await sync(); toast(n + ' pozo(s) eliminados.'); pintarLista(); }
+    }
+  });
+}
+
+/* ---- Administrador: opciones, colores y claves ---- */
+function openAdmin() {
+  let areaSel = 'geologia';
+  const sh = openSheet('Opciones, colores y claves',
+    '<h3>Opciones de pintado</h3><p class="mut small">Los cambios valen para todos los planos. Una opción en uso no se borra: se desactiva.</p>' +
+    '<select id="admArea" class="full">' + PINTAN.map((a) => '<option value="' + a + '">' + esc(nombreArea(a)) + '</option>').join('') + '</select>' +
+    '<div id="admList"></div><h3>Claves de acceso</h3><div id="admPins"></div>');
+
+  const pintar = () => {
+    const ests = estadosDeArea(areaSel);
+    sh.querySelector('#admList').innerHTML = ests.map((e) =>
+      '<div class="erow" data-id="' + e.id + '"><input type="color" class="c" value="' + esc(e.color) + '">' +
+      '<input type="text" class="n" value="' + esc(e.nombre) + '" maxlength="60">' +
+      '<input type="number" class="o" value="' + e.orden + '" title="Orden">' +
+      '<label class="chk"><input type="checkbox" class="a"' + (e.activo ? ' checked' : '') + '> activa</label>' +
+      '<button class="btn" data-act="saveest">Guardar</button></div>').join('') +
+      '<div class="erow new"><input type="color" class="c" value="#3b82f6"><input type="text" class="n" placeholder="Nueva opción (ej. Ø 6 1/2 pulg)" maxlength="60">' +
+      '<input type="number" class="o" value="' + (ests.length + 1) + '" title="Orden"><label class="chk"><input type="checkbox" class="a" checked> activa</label>' +
+      '<button class="btn" data-act="addest">Agregar</button></div>';
+  };
+  const pintarPins = () => {
+    sh.querySelector('#admPins').innerHTML = AREAS.map((a) =>
+      '<div class="erow" data-area="' + a.id + '"><span class="pn">' + a.icono + ' ' + esc(a.nombre) + '</span>' +
+      '<input type="password" class="pin4" inputmode="numeric" maxlength="4" placeholder="4 dígitos" autocomplete="new-password">' +
+      '<button class="btn" data-act="savepin">Cambiar</button></div>').join('');
+  };
+  pintar(); pintarPins();
+  sh.querySelector('#admArea').addEventListener('change', (e) => { areaSel = e.target.value; pintar(); });
+
+  sh.addEventListener('click', async (ev) => {
+    const b = ev.target.closest('[data-act]');
+    if (!b) return;
+    const row = b.closest('.erow');
+    if (b.dataset.act === 'saveest' || b.dataset.act === 'addest') {
+      const nombre = row.querySelector('.n').value.trim();
+      if (!nombre) { toast('Escribe un nombre para la opción.'); return; }
+      const id = b.dataset.act === 'saveest' ? Number(row.dataset.id) : null;
+      const r = await needOnline(() => rpc('guardar_estado', {
+        p_token: S.session.token, p_id: id, p_area: areaSel, p_nombre: nombre,
+        p_color: row.querySelector('.c').value, p_activo: row.querySelector('.a').checked,
+        p_orden: parseInt(row.querySelector('.o').value, 10) || 0
+      }));
+      if (r != null) { await sync(); pintar(); toast('Guardado.'); }
+    } else if (b.dataset.act === 'savepin') {
+      const pin = row.querySelector('.pin4').value.trim();
+      if (!/^\d{4}$/.test(pin)) { toast('La clave debe tener exactamente 4 dígitos.'); return; }
+      const area = row.dataset.area;
+      const r = await needOnline(async () => { await rpc('cambiar_pin', { p_token: S.session.token, p_area: area, p_pin: pin }); return true; });
+      if (r) {
+        row.querySelector('.pin4').value = '';
+        if (area === S.session.area) {   // la clave local de este equipo también cambia
+          const salt = randHex();
+          S.pinChecks[area] = { salt, hash: await hashPin(area, pin, salt) };
+          Store.set('pinChecks', S.pinChecks);
+        }
+        toast('Clave de ' + nombreArea(area) + ' cambiada. Se cerraron sus otras sesiones.', 3500);
+      }
+    }
+  });
+}
+
+/* ---------------- Eventos globales ---------------- */
+function onClick(e) {
+  const b = e.target.closest('[data-act]');
+  if (!b || b.disabled) return;
+  const act = b.dataset.act;
+  switch (act) {
+    case 'area': S.pinArea = b.dataset.area; S.pinBuf = ''; renderPin(); break;
+    case 'pinkey': pinPress(b.dataset.k); break;
+    case 'pinback': if (!S.pinBusy) { S.pinBuf = S.pinBuf.slice(0, -1); renderPin(); } break;
+    case 'pincancel': S.pinBuf = ''; renderHome(); break;
+    case 'menu': openMenu(); break;
+    case 'closesheet': closeSheet(); break;
+    case 'mi': menuAction(b.dataset.m); break;
+    case 'abrirarch': abrirArchivado(b.dataset.id); break;
+    case 'tab': S.view = b.dataset.v; S.sel.clear(); S.undo = null; S.brush = undefined; saveUi(); refreshAll(); hideInfo(); break;
+    case 'mode': S.mode = b.dataset.m; S.sel.clear(); S.rect = null; renderDock(); renderHint(); requestDraw(); break;
+    case 'brush': S.brush = b.dataset.b === 'borrar' ? 'borrar' : Number(b.dataset.b); renderDock(); renderHint(); break;
+    case 'applysel': {
+      if (S.brush === undefined) { toast('Elige primero una opción de pintado.'); break; }
+      const n = applyToWells([...S.sel], brushValue());
+      S.sel.clear(); renderDock(); requestDraw();
+      toast(n + ' pozo(s) pintados.', 1500);
+      break;
+    }
+    case 'clearsel': S.sel.clear(); renderDock(); requestDraw(); break;
+    case 'undo': { const n = undoLast(); if (n) toast('Deshecho (' + n + ' pozo(s)).', 1500); break; }
+    case 'zin': zoomAt(($('cv').clientWidth) / 2, ($('cv').clientHeight) / 2, 1.6); S.userMoved = true; requestDraw(); break;
+    case 'zout': zoomAt(($('cv').clientWidth) / 2, ($('cv').clientHeight) / 2, 1 / 1.6); S.userMoved = true; requestDraw(); break;
+    case 'zfit': refit(); break;
+    case 'hideinfo': hideInfo(); break;
+    case 'sync': sync().then(() => { if (S.error) toast(S.error, 5000); }); break;
+    default: break;
+  }
+}
+
+function onKey(e) {
+  if (S.screen !== 'pin') return;
+  if (/^\d$/.test(e.key)) pinPress(e.key);
+  else if (e.key === 'Backspace' && !S.pinBusy) { S.pinBuf = S.pinBuf.slice(0, -1); renderPin(); }
+  else if (e.key === 'Escape') { S.pinBuf = ''; renderHome(); }
+}
+
+async function init() {
+  app = $('app');
+  await Store.init();
+  const [sessions, pinChecks, queue, cache, arch, ui, active] = await Promise.all(
+    ['sessions', 'pinChecks', 'queue', 'cache', 'archivados', 'ui', 'active'].map((k) => Store.get(k)));
+  S.sessions = sessions || {};
+  S.pinChecks = pinChecks || {};
+  S.queue = Array.isArray(queue) ? queue : [];
+  rebuildPend();
+  if (cache) { try { setCache(cache); } catch (e) { S.cache = null; } }
+  if (arch) for (const id of Object.keys(arch)) S.archivados[id] = normArchivado(arch[id]);
+  if (ui) { S.view = ui.view || S.view; S.planoId = ui.planoId || null; S.archivado = !!ui.archivado; }
+  ensurePlano();
+
+  document.addEventListener('click', onClick);
+  document.addEventListener('keydown', onKey);
+  root.addEventListener('online', () => sync());
+  root.addEventListener('offline', () => { S.offline = true; renderSync(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+  setInterval(() => { if (!document.hidden && !S.syncing) sync(); }, 45000);
+
+  if (active && S.sessions[active] && S.sessions[active].expira > Date.now()) {
+    S.session = Object.assign({ area: active }, S.sessions[active]);
+    if (PINTAN.indexOf(active) >= 0) S.view = S.view && PINTAN.indexOf(S.view) >= 0 ? S.view : active;
+    renderApp();
+    sync();
+  } else {
+    renderHome();
+    if (S.queue.length) sync();
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+/* ---------------------------------------------------------------------
+   Arranque y exportación para pruebas
+   --------------------------------------------------------------------- */
+const API = {
+  S, Store, rpc, parseCsv, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
+  setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
+  applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
+  canPaint, estadosDeArea, geoDe
+};
+if (typeof module !== 'undefined' && module.exports) module.exports = API;
+if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
+if (HAS_DOM) {
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+}
+})(typeof globalThis !== 'undefined' ? globalThis : window);
