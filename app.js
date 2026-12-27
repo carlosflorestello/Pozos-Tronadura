@@ -59,6 +59,7 @@ const S = {
   pend: new Map(),     // índice de la cola: p|w|a -> marca
   screen: 'home',
   view: 'geologia',    // capa que se está viendo
+  halo: true,          // halo de seguridad de 20 m (solo se dibuja en la vista Tronadura)
   planoId: null,
   archivado: false,
   mode: 'punto',       // punto | area | varios
@@ -303,6 +304,69 @@ function contar(datos, area) {
     if (!m || m.s == null) out.sin++; else out.por[m.s] = (out.por[m.s] || 0) + 1;
   }
   return out;
+}
+
+/* ---------------- Halo de seguridad (Tronadura) ----------------
+   Un solo halo general: la unión de círculos de HALO_M metros alrededor de cada
+   pozo con avance de carguío ("Con avance"). El borde queda a 20 m del pozo
+   cargado más externo. */
+const HALO_M = 20;
+const normTxt = (t) => String(t == null ? '' : t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+function estadosConAvance() {
+  const ids = new Set();
+  if (S.cache) for (const e of S.cache.estados) if (e.area === 'tronadura' && normTxt(e.nombre) === 'con avance') ids.add(e.id);
+  return ids;
+}
+function pozosCargados(datos, geo) {
+  const out = [];
+  if (!datos || !geo) return out;
+  const ids = estadosConAvance();
+  if (!ids.size) return out;
+  for (const p of geo.pts) {
+    const m = marcaDe(datos, p.id, 'tronadura');
+    if (m && m.s != null && ids.has(m.s)) out.push(p);
+  }
+  return out;
+}
+let haloCv = null;
+function dibujaHalo(ctx, W, H, dpr, vp, cargados) {
+  if (!cargados.length) return;
+  const R = HALO_M * vp.s;
+  const bw = 3;
+  const vis = [];
+  for (const p of cargados) {
+    const q = toScreen(vp, p.x, p.y);
+    if (q[0] < -R - bw || q[0] > W + R + bw || q[1] < -R - bw || q[1] > H + R + bw) continue;
+    vis.push(q);
+  }
+  if (!vis.length) return;
+  // relleno: unión de círculos (todos con el mismo sentido, relleno no-cero)
+  ctx.beginPath();
+  for (const q of vis) { ctx.moveTo(q[0] + R, q[1]); ctx.arc(q[0], q[1], R, 0, Math.PI * 2); }
+  ctx.fillStyle = 'rgba(251,146,60,.16)';
+  ctx.fill();
+  // borde del contorno general: (unión con radio R+bw) menos (unión con radio R)
+  if (!haloCv) haloCv = document.createElement('canvas');
+  if (haloCv.width !== Math.round(W * dpr) || haloCv.height !== Math.round(H * dpr)) {
+    haloCv.width = Math.round(W * dpr); haloCv.height = Math.round(H * dpr);
+  }
+  const o = haloCv.getContext('2d');
+  o.setTransform(dpr, 0, 0, dpr, 0, 0);
+  o.clearRect(0, 0, W, H);
+  o.globalCompositeOperation = 'source-over';
+  o.beginPath();
+  for (const q of vis) { o.moveTo(q[0] + R + bw, q[1]); o.arc(q[0], q[1], R + bw, 0, Math.PI * 2); }
+  o.fillStyle = '#fb923c';
+  o.fill();
+  o.globalCompositeOperation = 'destination-out';
+  o.beginPath();
+  for (const q of vis) { o.moveTo(q[0] + R, q[1]); o.arc(q[0], q[1], R, 0, Math.PI * 2); }
+  o.fill();
+  o.globalCompositeOperation = 'source-over';
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(haloCv, 0, 0);
+  ctx.restore();
 }
 
 function canPaint() {
@@ -768,6 +832,11 @@ function renderDock() {
   const cnt = contar(datos, S.view);
   const estados = estadosDeArea(S.view);
   const paint = canPaint();
+  if (S.view === 'tronadura') {
+    const nc = pozosCargados(datos, geoDe(datos)).length;
+    html += '<div class="halo-row"><button class="mode halo' + (S.halo ? ' on' : '') + '" data-act="halo" aria-pressed="' + (S.halo ? 'true' : 'false') + '">Halo ' + HALO_M + ' m: ' + (S.halo ? 'activado' : 'apagado') + '</button>' +
+      '<span>' + (nc ? 'Desde el último pozo cargado (' + nc + ' con avance)' : 'Aún no hay pozos con avance') + '</span></div>';
+  }
 
   if (S.archivado) {
     html += '<div class="banner">Plano tronado · solo vista</div>';
@@ -865,6 +934,7 @@ function draw() {
   const conEtiqueta = vp.s > 4.4;
   ctx.font = clamp(r * 1.15, 9, 12) + 'px system-ui,sans-serif';
   ctx.textAlign = 'center';
+  if (S.view === 'tronadura' && S.halo) dibujaHalo(ctx, W, H, dpr, vp, pozosCargados(datos, geo));
   for (const p of geo.pts) {
     const q = toScreen(vp, p.x, p.y);
     if (q[0] < -20 || q[0] > W + 20 || q[1] < -20 || q[1] > H + 20) continue;
@@ -1304,6 +1374,7 @@ function onClick(e) {
       break;
     }
     case 'clearsel': S.sel.clear(); renderDock(); requestDraw(); break;
+    case 'halo': S.halo = !S.halo; Store.set('halo', S.halo); renderDock(); requestDraw(); break;
     case 'undo': { const n = undoLast(); if (n) toast('Deshecho (' + n + ' pozo(s)).', 1500); break; }
     case 'zin': zoomAt(($('cv').clientWidth) / 2, ($('cv').clientHeight) / 2, 1.6); S.userMoved = true; requestDraw(); break;
     case 'zout': zoomAt(($('cv').clientWidth) / 2, ($('cv').clientHeight) / 2, 1 / 1.6); S.userMoved = true; requestDraw(); break;
@@ -1324,8 +1395,9 @@ function onKey(e) {
 async function init() {
   app = $('app');
   await Store.init();
-  const [sessions, pinChecks, queue, cache, arch, ui, active] = await Promise.all(
-    ['sessions', 'pinChecks', 'queue', 'cache', 'archivados', 'ui', 'active'].map((k) => Store.get(k)));
+  const [sessions, pinChecks, queue, cache, arch, ui, active, halo] = await Promise.all(
+    ['sessions', 'pinChecks', 'queue', 'cache', 'archivados', 'ui', 'active', 'halo'].map((k) => Store.get(k)));
+  S.halo = halo !== false;
   S.sessions = sessions || {};
   S.pinChecks = pinChecks || {};
   S.queue = Array.isArray(queue) ? queue : [];
@@ -1361,7 +1433,7 @@ const API = {
   S, Store, rpc, parseCsv, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  canPaint, estadosDeArea, geoDe
+  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto

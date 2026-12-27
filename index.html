@@ -83,13 +83,16 @@ h2{margin:0;font-size:22px}
 .mode{flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 2px;font-size:12px}
 .mode.on{border-color:var(--acc);background:#141b2e;color:#fff;font-weight:600}
 .mode.undo{flex:.9}
+.halo-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12px;color:var(--mut)}
+.halo-row .mode{flex:none;padding:8px 12px}
+.mode.halo.on{border-color:#fb923c;background:#2a1a0c;color:#fff}
 .selbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:13px}
 .selbar span{flex:1;color:var(--mut)}
 .btn{background:var(--acc);border:0;border-radius:8px;padding:8px 14px;font-weight:600;color:#fff}
 .btn.ghost{background:var(--panel2);border:1px solid var(--line);color:var(--tx)}
 .btn.warn{background:#92400e;margin-top:6px}
-.chips{display:flex;flex-wrap:wrap;gap:5px;max-height:152px;overflow-y:auto}
-.chip{display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:5px 9px;font-size:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;max-height:118px;overflow-y:auto}
+.chip{display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:6px 10px;font-size:12px}
 .chip i{width:12px;height:12px;border-radius:50%;display:inline-block}
 .chip em{font-style:normal;color:var(--mut)}
 .chip.on{border-color:#fff;background:#232838;font-weight:600}
