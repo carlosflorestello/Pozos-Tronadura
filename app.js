@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v1';
+const VERSION_APP = 'v3';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -1190,12 +1190,25 @@ async function abrirArchivado(id) {
 }
 
 /* ---- Geomensura: cargar planos ---- */
+/* Pozos que ya no vienen y cuyo punto EXACTO (misma coordenada) lo ocupa ahora un pozo con otro ID */
+function paresCambioId(planoId) {
+  const d = S.cache && S.cache.pozos[planoId];
+  if (!d) return [];
+  const viejos = d.filter((p) => !p.v), nuevos = d.filter((p) => p.v);
+  const usados = new Set(), pares = [];
+  for (const o of viejos) {
+    const n = nuevos.find((q) => q.id !== o.id && !usados.has(q.id) && Math.abs(q.e - o.e) < 0.0005 && Math.abs(q.n - o.n) < 0.0005);
+    if (n) { usados.add(n.id); pares.push({ de: o.id, a: n.id, e: o.e, n: o.n }); }
+  }
+  return pares;
+}
+
 function openCargar() {
   let entradas = [];
   const sh = openSheet('Cargar planos',
     '<p class="mut">Sube el CSV de Geomensura (sin encabezados). Si el plano ya existe, se sube como versión nueva y el avance ya pintado se conserva.</p>' +
     '<label class="file"><input id="csv" type="file" accept=".csv,.txt,text/csv,text/plain" multiple><span>📄 Elegir archivo(s)</span></label>' +
-    '<div id="prev"></div><h3>Planos vigentes</h3><div id="lista"></div>');
+    '<div id="prev"></div><div id="idrev"></div><h3>Planos vigentes</h3><div id="lista"></div>');
 
   const pintarLista = () => {
     const cont = sh.querySelector('#lista');
@@ -1203,6 +1216,8 @@ function openCargar() {
     cont.innerHTML = pl.length ? pl.map((p) =>
       '<div class="card"><b>' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · v' + p.version + ' · ' + p.pozos + ' pozos' +
       (p.faltantes ? '<div class="amb">⚠ ' + p.faltantes + ' pozo(s) ya no vienen en la última versión.</div>' +
+        (paresCambioId(p.id).length ? '<div class="amb">🔁 ' + paresCambioId(p.id).length + ' pozo(s) parecen haber cambiado de ID (misma coordenada exacta).</div>' +
+          '<button class="btn" data-act="cambioid" data-id="' + esc(p.id) + '">Revisar cambios de ID</button> ' : '') +
         '<button class="btn warn" data-act="delfalt" data-id="' + esc(p.id) + '">Revisar y eliminar</button>' : '') + '</div>').join('')
       : '<p class="mut">Todavía no hay planos cargados.</p>';
   };
@@ -1266,6 +1281,7 @@ function openCargar() {
             '<div>' + (r.primera_vez ? 'Plano nuevo: todos los pozos parten sin marca.' :
               r.nuevos + ' pozo(s) nuevo(s) entran sin marca.') + '</div>' +
             (r.movidos ? '<div class="amb">↔ ' + r.movidos + ' pozo(s) cambiaron de coordenadas y conservan su estado: ' + esc(listaIds(r.ids_movidos)) + '.</div>' : '') +
+            (r.ids_faltantes && r.ids_faltantes.length && r.ids_nuevos && r.ids_nuevos.length ? '<div class="amb">🔁 Si algún pozo solo cambió de ID, usa «Revisar cambios de ID» en la lista de planos.</div>' : '') +
             (r.faltantes ? '<div class="amb">⚠ ' + r.faltantes + ' pozo(s) ya no vienen en esta versión (se conservan con su avance): ' + esc(listaIds(r.ids_faltantes)) + '.</div>' : '') +
             '</div>';
         } catch (err) {
@@ -1276,6 +1292,19 @@ function openCargar() {
       await sync();
       pintarPrev(res);
       pintarLista();
+    } else if (b.dataset.act === 'cambioid') {
+      const id = b.dataset.id, pares = paresCambioId(id);
+      const box = sh.querySelector('#idrev');
+      box.innerHTML = '<div class="card"><b>Cambios de ID con la misma coordenada</b><p class="mut small">Marca los que quieres traspasar: el avance del pozo antiguo pasa al nuevo y el antiguo se elimina.</p>' +
+        pares.map((p, i) => '<label class="idpar"><input type="checkbox" checked data-i="' + i + '"> El pozo <b>' + p.de + '</b> ahora es el <b>' + p.a + '</b></label>').join('') +
+        '<button class="btn" data-act="cambioidok" data-id="' + esc(id) + '">Traspasar avance y eliminar los antiguos</button></div>';
+      box.scrollIntoView({ block: 'nearest' });
+    } else if (b.dataset.act === 'cambioidok') {
+      const id = b.dataset.id, pares = paresCambioId(id);
+      const sel = Array.from(sh.querySelectorAll('#idrev input:checked')).map((c) => pares[Number(c.dataset.i)]).filter(Boolean);
+      if (!sel.length) { toast('No hay ningún pozo marcado.'); return; }
+      const r = await needOnline(() => rpc('traspasar_avance', { p_token: S.session.token, p_plano: id, p_pares: sel.map((p) => ({ de: p.de, a: p.a })) }));
+      if (r) { await sync(); sh.querySelector('#idrev').innerHTML = ''; toast(r.traspasados + ' pozo(s) traspasados' + (r.omitidos ? ', ' + r.omitidos + ' omitidos.' : '.')); pintarLista(); }
     } else if (b.dataset.act === 'delfalt') {
       const id = b.dataset.id;
       const d = S.cache && S.cache.pozos[id];
