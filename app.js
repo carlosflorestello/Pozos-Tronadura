@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v4';
+const VERSION_APP = 'v5';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -25,6 +25,19 @@ const PINTAN = ['perforacion', 'geologia', 'tronadura'];   // áreas con capa de
 const COLOR_SIN_MARCA = '#6b7280';
 const HIT_PX = 18;
 
+const GRUPOS = [1, 2, 3, 4];
+const GRUPO_VIGENCIA_MS = 12 * 3600 * 1000;   // el grupo elegido se vuelve a preguntar pasadas 12 h
+/* Turno según la hora de Chile: día 08:00-20:00, noche 20:00-08:00. La noche cuenta en la fecha en que partió. */
+function turnoDe(ms) {
+  const f = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const o = {};
+  for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;
+  const h = Number(o.hour);
+  let fecha = o.year + '-' + o.month + '-' + o.day;
+  if (h < 8) { const d = new Date(Date.UTC(Number(o.year), Number(o.month) - 1, Number(o.day)) - 86400000); fecha = d.toISOString().slice(0, 10); }
+  const turno = h >= 8 && h < 20 ? 'dia' : 'noche';
+  return { turno, fecha, key: fecha + '|' + turno, nombre: turno === 'dia' ? 'día' : 'noche' };
+}
 const nombreArea = (id) => (AREAS.find((a) => a.id === id) || {}).nombre || id;
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -59,6 +72,8 @@ const S = {
   pend: new Map(),     // índice de la cola: p|w|a -> marca
   screen: 'home',
   view: 'geologia',    // capa que se está viendo
+  programa: {},        // 'fecha|turno' -> grupo programado (calendario 7x7)
+  grupo: null,         // {g, t}: grupo de Geología elegido en este teléfono
   halo: true,          // halo de seguridad de 20 m (solo se dibuja en la vista Tronadura)
   planoId: null,
   archivado: false,
@@ -235,7 +250,7 @@ function normPozos(arr) {
 }
 function normMarcas(arr) {
   const m = new Map();
-  for (const x of arr || []) m.set(x.w + '|' + x.a, { s: x.s, t: x.t });
+  for (const x of arr || []) m.set(x.w + '|' + x.a, { s: x.s, t: x.t, g: x.g == null ? null : x.g, tu: x.tu || null });
   return m;
 }
 function setCache(raw) {
@@ -287,10 +302,10 @@ const persistQueue = () => Store.set('queue', S.queue);
 function marcaDe(datos, wid, area) {
   if (!S.archivado) {
     const p = S.pend.get(keyOf(datos.plano.id, wid, area));
-    if (p) return { s: p.s, t: p.t, pend: true };
+    if (p) return { s: p.s, t: p.t, g: p.g == null ? null : p.g, pend: true };
   }
   const m = datos.marcas.get(wid + '|' + area);
-  return m ? { s: m.s, t: m.t } : null;
+  return m ? { s: m.s, t: m.t, g: m.g, tu: m.tu } : null;
 }
 const estadoDe = (s) => (S.cache && S.cache.estadoPorId[s]) || null;
 const colorDe = (s) => { const e = estadoDe(s); return e ? e.color : COLOR_SIN_MARCA; };
@@ -316,6 +331,31 @@ function pendientesMuestreo(datos) {
     if (esBase('geologia', mg ? mg.s : null)) ids.add(p.id);
   }
   return { ids, perforados, pendientes: ids.size };
+}
+
+/* Pozos que Geología resolvió en el turno actual (y cuántos por el grupo indicado). */
+function produccionTurno(datos, key, grupo) {
+  let turno = 0, g = 0;
+  if (!datos) return { turno, grupo: g };
+  for (const p of datos.pozos) {
+    const m = marcaDe(datos, p.id, 'geologia');
+    if (!m || m.s == null || esBase('geologia', m.s) || !m.t) continue;
+    if (turnoDe(m.t).key !== key) continue;
+    turno++;
+    if (grupo != null && m.g === grupo) g++;
+  }
+  return { turno, grupo: g };
+}
+function openGrupo() {
+  const actual = grupoVigente();
+  const prog = programadoAhora();
+  const tt = turnoDe(Date.now());
+  const sh = openSheet('¿Qué grupo eres?',
+    '<p class="mut">Cada pozo que muestrees queda registrado con tu grupo y el turno (día 08:00-20:00, noche 20:00-08:00).</p>' +
+    (prog ? '<p class="sug">Según el calendario, ahora (turno ' + tt.nombre + ') le toca al <b>grupo ' + prog + '</b>.</p>' : '') +
+    '<div class="grupos">' + GRUPOS.map((n) => '<button class="gbtn' + (actual === n ? ' on' : '') + (prog === n ? ' sug' : '') + '" data-act="setgrupo" data-g="' + n + '">Grupo ' + n + (prog === n ? '<small>le toca ahora</small>' : '') + '</button>').join('') + '</div>' +
+    '<p class="mut small">Se vuelve a preguntar pasadas 12 horas.</p>');
+  return sh;
 }
 
 function contar(datos, area) {
@@ -390,6 +430,20 @@ function dibujaHalo(ctx, W, H, dpr, vp, cargados) {
   ctx.restore();
 }
 
+function grupoVigente() {
+  const g = S.grupo;
+  return g && GRUPOS.indexOf(g.g) >= 0 && Date.now() - g.t < GRUPO_VIGENCIA_MS ? g.g : null;
+}
+function setGrupo(n) {
+  S.grupo = { g: n, t: Date.now() };
+  Store.set('grupo', S.grupo);
+}
+function programadoAhora() {
+  const g = S.programa[turnoDe(Date.now()).key];
+  return GRUPOS.indexOf(g) >= 0 ? g : null;
+}
+const pideGrupo = () => S.view === 'geologia';   // solo Geología lleva grupo
+
 function canPaint() {
   const a = S.session && S.session.area;
   if (!a || S.archivado) return false;
@@ -403,6 +457,11 @@ function applyToWells(ids, estadoId) {
   if (!canPaint()) return 0;
   const datos = datosPlano();
   if (!datos) return 0;
+  const grupo = pideGrupo() ? grupoVigente() : null;
+  if (pideGrupo() && !grupo) {
+    if (HAS_DOM) { toast('Primero elige tu grupo.', 2200); openGrupo(); }
+    return 0;
+  }
   const t = Date.now();
   const antes = [];
   let n = 0;
@@ -411,7 +470,7 @@ function applyToWells(ids, estadoId) {
     const prevS = prev ? prev.s : null;
     if (prevS === estadoId) continue;
     antes.push({ w, s: prevS });
-    enqueue({ p: datos.plano.id, w, a: S.view, s: estadoId, t, by: S.session.area });
+    enqueue({ p: datos.plano.id, w, a: S.view, s: estadoId, t, by: S.session.area, g: grupo });
     n++;
   }
   if (n) {
@@ -426,7 +485,7 @@ function undoLast() {
   const u = S.undo;
   if (!u || !canPaint() || u.planoId !== S.planoId || u.area !== S.view) return 0;
   const t = Date.now();
-  for (const it of u.items) enqueue({ p: u.planoId, w: it.w, a: u.area, s: it.s, t, by: S.session.area });
+  for (const it of u.items) enqueue({ p: u.planoId, w: it.w, a: u.area, s: it.s, t, by: S.session.area, g: u.area === 'geologia' ? grupoVigente() : null });
   S.undo = null;
   persistQueue();
   if (HAS_DOM) { renderDock(); renderSync(); requestDraw(); }
@@ -466,7 +525,7 @@ async function flushQueue() {
       try {
         const res = await rpc('aplicar_marcas', {
           p_token: ses.token,
-          p_marcas: chunk.map((x) => ({ p: x.p, w: x.w, a: x.a, s: x.s, t: x.t }))
+          p_marcas: chunk.map((x) => (x.g != null ? { p: x.p, w: x.w, a: x.a, s: x.s, t: x.t, g: x.g } : { p: x.p, w: x.w, a: x.a, s: x.s, t: x.t }))
         });
         quitarDeCola(chunk);
         omitidas += (res && res.omitidas) || 0;
@@ -493,6 +552,14 @@ async function pullAll() {
   const raw = await rpc('bajar_todo', { p_token: S.session.token });
   setCache(raw);
   await Store.set('cache', raw);
+  try {   // calendario de turnos (si la base aún no lo tiene, se ignora)
+    const prog = await rpc('bajar_programa', { p_token: S.session.token });
+    const mp = {};
+    for (const x of prog || []) mp[x.f + '|' + x.tu] = x.g;
+    S.programa = mp;
+    await Store.set('programa', mp);
+    if (HAS_DOM && document.querySelector('#sheet [data-act=setgrupo]')) openGrupo();   // el selector ya estaba abierto: ahora con la sugerencia
+  } catch (e) { if (e.red) throw e; }
   ensurePlano();
   const avisos = [];
   for (const p of S.cache.planos) {
@@ -726,6 +793,7 @@ async function pinPress(k) {
   S.pinBuf = '';
   if (r.ok) {
     renderApp();
+    if (S.session && S.session.area === 'geologia' && !grupoVigente()) openGrupo();
     if (r.offline) toast('Entraste sin conexión. Las marcas se enviarán cuando vuelva internet.', 4000);
     sync();
   } else {
@@ -857,6 +925,11 @@ function renderDock() {
     const b = pendientesMuestreo(datos);
     html += '<div class="halo-row brecha"><span>🧪 Pendientes de muestreo: <b>' + b.pendientes + '</b> de ' + b.perforados + ' perforados</span>' +
       (b.pendientes ? '<span class="cel">○ anillo celeste</span>' : '') + '</div>';
+    const tt = turnoDe(Date.now());
+    const gv = grupoVigente();
+    const dt = produccionTurno(datos, tt.key, gv);
+    html += '<div class="halo-row brecha"><span>Turno ' + tt.nombre + ' · este turno: <b>' + dt.turno + '</b> pozos resueltos' + (gv ? ' (grupo ' + gv + ': <b>' + dt.grupo + '</b>)' : '') + '</span>' +
+      (canPaint() ? '<button class="mode grp' + (gv ? ' on' : '') + '" data-act="grupo">' + (gv ? 'Grupo ' + gv + ' ▾' : 'Elegir grupo') + '</button>' : '') + '</div>';
   }
   if (S.view === 'tronadura') {
     const nc = pozosCargados(datos, geoDe(datos)).length;
@@ -1013,7 +1086,7 @@ function showInfo(p) {
     const m = marcaDe(datos, p.id, a);
     const e = m && m.s != null ? estadoDe(m.s) : null;
     return '<div class="row"><i style="background:' + (e ? e.color : COLOR_SIN_MARCA) + '"></i><span>' + esc(nombreArea(a)) + '</span><b>' +
-      esc(e ? e.nombre : 'Sin marca') + '</b><small>' + (m && m.t ? fmtHora(m.t) + (m.pend ? ' · sin enviar' : '') : '') + '</small></div>';
+      esc(e ? e.nombre : 'Sin marca') + '</b><small>' + (m && m.t ? fmtHora(m.t) + (a === 'geologia' && m.g ? ' · G' + m.g + ' ' + turnoDe(m.t).nombre : '') + (m.pend ? ' · sin enviar' : '') : '') + '</small></div>';
   }).join('');
   i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
     '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
@@ -1434,6 +1507,8 @@ function onClick(e) {
       break;
     }
     case 'clearsel': S.sel.clear(); renderDock(); requestDraw(); break;
+    case 'grupo': openGrupo(); break;
+    case 'setgrupo': setGrupo(Number(b.dataset.g)); closeSheet(); renderDock(); toast('Grupo ' + b.dataset.g + ' · turno ' + turnoDe(Date.now()).nombre, 1800); break;
     case 'halo': S.halo = !S.halo; Store.set('halo', S.halo); renderDock(); requestDraw(); break;
     case 'undo': { const n = undoLast(); if (n) toast('Deshecho (' + n + ' pozo(s)).', 1500); break; }
     case 'zin': zoomAt(($('cv').clientWidth) / 2, ($('cv').clientHeight) / 2, 1.6); S.userMoved = true; requestDraw(); break;
@@ -1455,8 +1530,10 @@ function onKey(e) {
 async function init() {
   app = $('app');
   await Store.init();
-  const [sessions, pinChecks, queue, cache, arch, ui, active, halo] = await Promise.all(
-    ['sessions', 'pinChecks', 'queue', 'cache', 'archivados', 'ui', 'active', 'halo'].map((k) => Store.get(k)));
+  const [sessions, pinChecks, queue, cache, arch, ui, active, halo, grupo, programa] = await Promise.all(
+    ['sessions', 'pinChecks', 'queue', 'cache', 'archivados', 'ui', 'active', 'halo', 'grupo', 'programa'].map((k) => Store.get(k)));
+  S.grupo = grupo || null;
+  S.programa = programa || {};
   S.halo = halo !== false;
   S.sessions = sessions || {};
   S.pinChecks = pinChecks || {};
@@ -1493,7 +1570,7 @@ const API = {
   S, Store, rpc, parseCsv, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo
+  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
