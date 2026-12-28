@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v3';
+const VERSION_APP = 'v4';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -297,6 +297,27 @@ const colorDe = (s) => { const e = estadoDe(s); return e ? e.color : COLOR_SIN_M
 function estadosDeArea(area) {
   return S.cache ? S.cache.estados.filter((e) => e.area === area).sort((a, b) => a.orden - b.orden || a.id - b.id) : [];
 }
+/* Brecha de muestreo: pozos que Perforación ya informó (estado distinto del base) y Geología aún no resuelve. */
+function esBase(area, s) {
+  if (s == null) return true;
+  const e = estadosDeArea(area).filter((x) => x.activo)[0];
+  return !!e && e.id === s;
+}
+function pendientesMuestreo(datos) {
+  const ids = new Set();
+  let perforados = 0;
+  if (!datos) return { ids, perforados, pendientes: 0 };
+  for (const p of datos.pozos) {
+    if (p.v === false) continue;
+    const mp = marcaDe(datos, p.id, 'perforacion');
+    if (!mp || esBase('perforacion', mp.s)) continue;
+    perforados++;
+    const mg = marcaDe(datos, p.id, 'geologia');
+    if (esBase('geologia', mg ? mg.s : null)) ids.add(p.id);
+  }
+  return { ids, perforados, pendientes: ids.size };
+}
+
 function contar(datos, area) {
   const out = { sin: 0, por: {} };
   for (const p of datos.pozos) {
@@ -832,6 +853,11 @@ function renderDock() {
   const cnt = contar(datos, S.view);
   const estados = estadosDeArea(S.view);
   const paint = canPaint();
+  if (S.view === 'geologia' && !S.archivado) {
+    const b = pendientesMuestreo(datos);
+    html += '<div class="halo-row brecha"><span>🧪 Pendientes de muestreo: <b>' + b.pendientes + '</b> de ' + b.perforados + ' perforados</span>' +
+      (b.pendientes ? '<span class="cel">○ anillo celeste</span>' : '') + '</div>';
+  }
   if (S.view === 'tronadura') {
     const nc = pozosCargados(datos, geoDe(datos)).length;
     html += '<div class="halo-row"><button class="mode halo' + (S.halo ? ' on' : '') + '" data-act="halo" aria-pressed="' + (S.halo ? 'true' : 'false') + '">Halo ' + HALO_M + ' m: ' + (S.halo ? 'activado' : 'apagado') + '</button>' +
@@ -935,6 +961,7 @@ function draw() {
   ctx.font = clamp(r * 1.15, 9, 12) + 'px system-ui,sans-serif';
   ctx.textAlign = 'center';
   if (S.view === 'tronadura' && S.halo) dibujaHalo(ctx, W, H, dpr, vp, pozosCargados(datos, geo));
+  const pendM = (S.view === 'geologia' && !S.archivado) ? pendientesMuestreo(datos).ids : null;
   for (const p of geo.pts) {
     const q = toScreen(vp, p.x, p.y);
     if (q[0] < -20 || q[0] > W + 20 || q[1] < -20 || q[1] > H + 20) continue;
@@ -943,6 +970,10 @@ function draw() {
     ctx.arc(q[0], q[1], r, 0, Math.PI * 2);
     ctx.fillStyle = m && m.s != null ? colorDe(m.s) : COLOR_SIN_MARCA;
     ctx.fill();
+    if (pendM && pendM.has(p.id)) {   // perforado y sin muestrear
+      ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 3.5, 0, Math.PI * 2); ctx.stroke();
+    }
     if (!p.v) {   // ya no viene en la última versión del plano
       ctx.setLineDash([3, 3]); ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(q[0], q[1], r + 3, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
@@ -1462,7 +1493,7 @@ const API = {
   S, Store, rpc, parseCsv, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M
+  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
