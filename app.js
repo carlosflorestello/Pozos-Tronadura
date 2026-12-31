@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v7';
+const VERSION_APP = 'v8';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -18,10 +18,11 @@ const AREAS = [
   { id: 'perforacion', nombre: 'Perforación',   icono: '🔩' },
   { id: 'geologia',    nombre: 'Geología',      icono: '🪨' },
   { id: 'tronadura',   nombre: 'Tronadura',     icono: '💥' },
+  { id: 'qaqc',        nombre: 'QAQC',          icono: '🧪' },
   { id: 'geomensura',  nombre: 'Geomensura',    icono: '📐' },
   { id: 'admin',       nombre: 'Administrador', icono: '👑' }
 ];
-const PINTAN = ['perforacion', 'geologia', 'tronadura'];   // áreas con capa de pintado
+const PINTAN = ['perforacion', 'geologia', 'tronadura', 'qaqc'];   // áreas con capa de pintado
 const COLOR_SIN_MARCA = '#6b7280';
 const HIT_PX = 18;
 
@@ -371,6 +372,32 @@ function openGrupo() {
     '<div class="grupos">' + GRUPOS.map((n) => '<button class="gbtn' + (actual === n ? ' on' : '') + (prog === n ? ' sug' : '') + '" data-act="setgrupo" data-g="' + n + '">Grupo ' + n + (prog === n ? '<small>le toca ahora</small>' : '') + '</button>').join('') + '</div>' +
     '<p class="mut small">Se vuelve a preguntar pasadas 12 horas.</p>');
   return sh;
+}
+
+/* QAQC: clasificación del plano según las marcas Mineral / Estéril de sus pozos. */
+function estadoQaqc(nombre) {
+  const e = estadosDeArea('qaqc').filter((x) => x.activo && normTxt(x.nombre) === nombre)[0];
+  return e ? e.id : null;
+}
+function clasificaQaqc(datos) {
+  const idM = estadoQaqc('mineral'), idE = estadoQaqc('esteril');
+  let m = 0, e = 0, n = 0;
+  if (!datos) return { m, e, n, total: 0, texto: '' };
+  for (const p of datos.pozos) {
+    if (p.v === false) continue;
+    const mk = marcaDe(datos, p.id, 'qaqc');
+    if (mk && mk.s != null && mk.s === idM) m++;
+    else if (mk && mk.s != null && mk.s === idE) e++;
+    else n++;
+  }
+  const total = m + e + n;
+  const pc = (x) => (total ? Math.round(100 * x / total) : 0);
+  let texto;
+  if (!m && !e) texto = 'Sin clasificar';
+  else if (m && e) texto = 'Plano mixto: ' + pc(m) + '% mineral · ' + pc(e) + '% estéril' + (n ? ' · ' + pc(n) + '% sin definir' : '');
+  else if (m) texto = n ? 'Mineral: ' + m + ' de ' + total + ' pozos definidos' : 'Plano mineral (completo)';
+  else texto = n ? 'Estéril: ' + e + ' de ' + total + ' pozos definidos' : 'Plano estéril (completo)';
+  return { m, e, n, total, texto };
 }
 
 function contar(datos, area) {
@@ -771,7 +798,7 @@ function renderHome() {
       '<p class="sub">Selecciona tu área para ingresar</p>' +
       (configurado() ? '' : '<div class="warn">Falta configurar <b>config.js</b> con la dirección y la clave pública de Supabase.</div>') +
       '<div class="tiles">' +
-        AREAS.map((a) => '<button class="tile' + (a.id === 'admin' ? ' wide' : '') + '" data-act="area" data-area="' + a.id + '">' +
+        AREAS.map((a) => '<button class="tile" data-act="area" data-area="' + a.id + '">' +
           '<span class="ico">' + a.icono + '</span><b>' + esc(a.nombre) + '</b></button>').join('') +
       '</div>' +
       '<div class="foot">' + VERSION_APP + ' · funciona sin conexión' + (pend ? ' · ' + pend + ' marca(s) por enviar' : '') + '</div>' +
@@ -945,6 +972,14 @@ function renderDock() {
     const dt = produccionTurno(datos, tt.key, gv);
     html += '<div class="halo-row brecha"><span>Turno ' + tt.nombre + ' · este turno: <b>' + dt.turno + '</b> pozos resueltos' + (gv ? ' (grupo ' + gv + ': <b>' + dt.grupo + '</b>)' : '') + '</span>' +
       (canPaint() ? '<button class="mode grp' + (gv ? ' on' : '') + '" data-act="grupo">' + (gv ? 'Grupo ' + gv + ' ▾' : 'Elegir grupo') + '</button>' : '') + '</div>';
+  }
+  if (S.view === 'qaqc' && !S.archivado) {
+    const cq = clasificaQaqc(datos);
+    html += '<div class="halo-row brecha"><span>🧪 <b>' + esc(cq.texto) + '</b></span></div>';
+    if (canPaint()) {
+      html += '<div class="modes"><button class="mode qa" data-act="qaplano" data-t="mineral">Todo el plano mineral</button>' +
+        '<button class="mode qa" data-act="qaplano" data-t="esteril">Todo el plano estéril</button></div>';
+    }
   }
   if (S.view === 'tronadura') {
     const nc = pozosCargados(datos, geoDe(datos)).length;
@@ -1545,6 +1580,16 @@ function onClick(e) {
       break;
     }
     case 'clearsel': S.sel.clear(); renderDock(); requestDraw(); break;
+    case 'qaplano': {
+      const d = datosPlano();
+      const id = estadoQaqc(b.dataset.t);
+      if (!d || id == null) { toast('No existe la opción ' + (b.dataset.t === 'mineral' ? 'Mineral' : 'Estéril') + ' en QAQC. Revisa Opciones del administrador.', 4000); break; }
+      const ids = d.pozos.filter((p) => p.v !== false).map((p) => p.id);
+      if (!confirm('Marcar los ' + ids.length + ' pozos del plano ' + d.plano.nombre + ' como ' + (b.dataset.t === 'mineral' ? 'MINERAL' : 'ESTÉRIL') + '?\nPuedes usar Deshacer justo después.')) break;
+      const n = applyToWells(ids, id);
+      toast(n + ' pozo(s) → ' + (b.dataset.t === 'mineral' ? 'mineral' : 'estéril'), 2000);
+      break;
+    }
     case 'grupo': openGrupo(); break;
     case 'setgrupo': setGrupo(Number(b.dataset.g)); closeSheet(); renderDock(); toast('Grupo ' + b.dataset.g + ' · turno ' + turnoDe(Date.now()).nombre, 1800); break;
     case 'halo': S.halo = !S.halo; Store.set('halo', S.halo); renderDock(); requestDraw(); break;
@@ -1608,7 +1653,7 @@ const API = {
   S, Store, rpc, parseCsv, resolverDuplicados, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
+  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
