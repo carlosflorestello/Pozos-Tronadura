@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v6';
+const VERSION_APP = 'v7';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -230,7 +230,6 @@ function parseCsv(texto) {
     const n = cols.map((c) => (c === '' ? NaN : Number(c)));
     if (n.slice(0, 6).some((x) => !isFinite(x))) { errores.push('Fila ' + (i + 1) + ': hay valores que no son números.'); return; }
     if (!Number.isInteger(n[3]) || n[3] < 0) { errores.push('Fila ' + (i + 1) + ': el ID del pozo debe ser un número entero.'); return; }
-    if (!Number.isInteger(n[5]) || n[5] < 0) { errores.push('Fila ' + (i + 1) + ': la versión debe ser un número entero.'); return; }
     if (!/^\d{4,}$/.test(cols[6])) { errores.push('Fila ' + (i + 1) + ': el código de plano "' + cols[6] + '" no es válido.'); return; }
     filas.push({ fila: i + 1, este: n[0], norte: n[1], largo: n[2], id: n[3], cota: n[4], version: n[5], codigo: cols[6] });
   });
@@ -242,13 +241,11 @@ function parseCsv(texto) {
   }
   const planos = [];
   for (const [codigo, fs] of grupos) {
-    const versiones = [...new Set(fs.map((f) => f.version))];
-    if (versiones.length > 1) { errores.push('El plano ' + codigo + ' trae más de una versión (' + versiones.join(', ') + ').'); continue; }
     const porId = new Map();
     for (const f of fs) { if (!porId.has(f.id)) porId.set(f.id, []); porId.get(f.id).push(f); }
     const repetidos = [...porId.entries()].filter((x) => x[1].length > 1);
     const toPozo = (f) => ({ id: f.id, este: f.este, norte: f.norte, largo: f.largo, cota: f.cota });
-    const plano = { id: codigo, banco: codigo.slice(0, 3), nombre: codigo.slice(3), version: versiones[0], pozos: [] };
+    const plano = { id: codigo, banco: codigo.slice(0, 3), nombre: codigo.slice(3), pozos: [] };
     if (repetidos.length) {
       plano.dup = { filas: fs.map(toPozo), repetidos: repetidos.map((x) => x[0]) };
     } else plano.pozos = fs.map(toPozo);
@@ -583,8 +580,8 @@ async function pullAll() {
   for (const p of S.cache.planos) {
     const a = previos[p.id];
     if (a && p.version > a.version) {
-      avisos.push('El plano ' + p.nombre + ' se actualizó a la versión ' + p.version +
-        (p.faltantes ? ' (' + p.faltantes + ' pozo(s) ya no vienen en esta versión)' : '') + '.');
+      avisos.push('El plano ' + p.nombre + ' se actualizó (carga ' + p.version + ')' +
+        (p.faltantes ? ' (' + p.faltantes + ' pozo(s) ya no vienen en la nueva carga)' : '') + '.');
     }
   }
   if (avisos.length && HAS_DOM) toast(avisos.join(' '), 7000);
@@ -872,7 +869,7 @@ function renderTop() {
   const planos = S.cache ? S.cache.planos : [];
   for (const p of planos) {
     opts += '<option value="v:' + esc(p.id) + '"' + (!S.archivado && p.id === S.planoId ? ' selected' : '') + '>' +
-      esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · v' + p.version + '</option>';
+      esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · carga ' + p.version + '</option>';
   }
   if (S.archivado && S.archivados[S.planoId]) {
     const pl = S.archivados[S.planoId].plano;
@@ -934,7 +931,7 @@ function renderDock() {
   }
   let html = '';
   const falt = S.archivado ? 0 : (datos.plano.faltantes || 0);
-  if (falt) html += '<div class="banner warn">⚠ ' + falt + ' pozo(s) ya no vienen en la última versión del plano. Se conservaron con su avance.</div>';
+  if (falt) html += '<div class="banner warn">⚠ ' + falt + ' pozo(s) ya no vienen en la última carga del plano. Se conservaron con su avance.</div>';
 
   const cnt = contar(datos, S.view);
   const estados = estadosDeArea(S.view);
@@ -1065,7 +1062,7 @@ function draw() {
       ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.5;
       ctx.beginPath(); ctx.arc(q[0], q[1], r + 3.5, 0, Math.PI * 2); ctx.stroke();
     }
-    if (!p.v) {   // ya no viene en la última versión del plano
+    if (!p.v) {   // ya no viene en la última carga del plano
       ctx.setLineDash([3, 3]); ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(q[0], q[1], r + 3, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
     }
@@ -1108,7 +1105,7 @@ function showInfo(p) {
   }).join('');
   i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
     '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
-    (p.v ? '' : ' · <span class="amb">ya no viene en la última versión</span>') + '</p>' + lineas;
+    (p.v ? '' : ' · <span class="amb">ya no viene en la última carga</span>') + '</p>' + lineas;
   i.hidden = false;
 }
 function hideInfo() { const i = $('info'); if (i) i.hidden = true; }
@@ -1284,7 +1281,7 @@ function openTronados() {
   openSheet('Planos tronados',
     lista.length
       ? '<div class="menu">' + lista.map((p) => '<button class="mi" data-act="abrirarch" data-id="' + esc(p.id) + '"><span>🗂️</span>' +
-          esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · v' + p.version +
+          esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · carga ' + p.version +
           '<small>' + (p.tronado ? 'Tronado ' + fmtHora(p.tronado) : '') + (S.archivados[p.id] ? ' · guardado en este equipo' : '') + '</small></button>').join('') + '</div>'
       : '<p class="mut">Todavía no hay planos tronados.</p>');
 }
@@ -1328,7 +1325,7 @@ function paresCambioId(planoId) {
 function openCargar() {
   let entradas = [];
   const sh = openSheet('Cargar planos',
-    '<p class="mut">Sube el CSV de Geomensura (sin encabezados). Si el plano ya existe, se sube como versión nueva y el avance ya pintado se conserva.</p>' +
+    '<p class="mut">Sube el CSV de Geomensura (sin encabezados). Si el plano ya existe, la última carga lo reemplaza y el avance ya pintado se conserva.</p>' +
     '<label class="file"><input id="csv" type="file" accept=".csv,.txt,text/csv,text/plain" multiple><span>📄 Elegir archivo(s)</span></label>' +
     '<div id="prev"></div><div id="idrev"></div><h3>Planos vigentes</h3><div id="lista"></div>');
 
@@ -1336,8 +1333,8 @@ function openCargar() {
     const cont = sh.querySelector('#lista');
     const pl = S.cache ? S.cache.planos : [];
     cont.innerHTML = pl.length ? pl.map((p) =>
-      '<div class="card"><b>' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · v' + p.version + ' · ' + p.pozos + ' pozos' +
-      (p.faltantes ? '<div class="amb">⚠ ' + p.faltantes + ' pozo(s) ya no vienen en la última versión.</div>' +
+      '<div class="card"><b>' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · carga ' + p.version + ' · ' + p.pozos + ' pozos' +
+      (p.faltantes ? '<div class="amb">⚠ ' + p.faltantes + ' pozo(s) ya no vienen en la última carga.</div>' +
         (paresCambioId(p.id).length ? '<div class="amb">🔁 ' + paresCambioId(p.id).length + ' pozo(s) parecen haber cambiado de ID (misma coordenada exacta).</div>' +
           '<button class="btn" data-act="cambioid" data-id="' + esc(p.id) + '">Revisar cambios de ID</button> ' : '') +
         '<button class="btn warn" data-act="delfalt" data-id="' + esc(p.id) + '">Revisar y eliminar</button>' : '') + '</div>').join('')
@@ -1370,13 +1367,10 @@ function openCargar() {
         const tro = S.cache && S.cache.tronados.find((x) => x.id === p.id);
         let estado = 'Plano nuevo.', bloqueado = false;
         if (tro) { estado = 'Este plano ya está tronado: no admite versiones nuevas.'; bloqueado = true; }
-        else if (vig && p.version < vig.version) { estado = 'Ya existe la versión ' + vig.version + '. Esta es más antigua.'; bloqueado = true; }
-        else if (vig && p.version === vig.version) estado = 'Reemplaza la misma versión (' + vig.version + ').';
-        else if (vig) estado = 'Versión nueva: reemplaza la ' + vig.version + ' y conserva el avance.';
+        else if (vig) estado = 'Reemplaza al plano cargado antes' + (vig.actualizado ? ' (' + new Date(vig.actualizado).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' }) + ')' : '') + ' y conserva el avance. Queda vigente esta carga.';
         p._bloqueado = bloqueado;
         const nota = p.dupResuelto ? '<div class="amb">ID repetidos: ' + ({ primero: 'se dejó solo el primero de cada uno', ultimo: 'se dejó solo el último de cada uno', ninguno: 'se eliminaron todos los repetidos', renombrar: 'se renombraron con IDs nuevos' })[p.dupResuelto] + '.</div>' : '';
-        h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Plano ' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · versión ' + p.version +
-          ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div>' + nota + '</div>';
+        h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Plano ' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div>' + nota + '</div>';
         if (bloqueado) errores.push(en.archivo);
       }
     }
@@ -1404,24 +1398,24 @@ function openCargar() {
     if (!b) return;
     if (b.dataset.act === 'subir') {
       b.disabled = true; b.textContent = 'Subiendo…';
-      const todos = entradas.flatMap((x) => x.planos).sort((a, c) => a.version - c.version);
+      const todos = entradas.flatMap((x) => x.planos);
       let res = '';
       for (const p of todos) {
         try {
           const r = await rpc('cargar_plano', {
             p_token: S.session.token,
-            p_plano: { id: p.id, nombre: p.nombre, banco: p.banco, version: p.version },
+            p_plano: { id: p.id, nombre: p.nombre, banco: p.banco },
             p_pozos: p.pozos
           });
-          res += '<div class="card ok"><b>✓ Plano ' + esc(p.nombre) + ' v' + p.version + '</b> subido (' + r.total + ' pozos).' +
+          res += '<div class="card ok"><b>✓ Plano ' + esc(p.nombre) + '</b> subido (' + r.total + ' pozos).' +
             '<div>' + (r.primera_vez ? 'Plano nuevo: todos los pozos parten sin marca.' :
               r.nuevos + ' pozo(s) nuevo(s) entran sin marca.') + '</div>' +
             (r.movidos ? '<div class="amb">↔ ' + r.movidos + ' pozo(s) cambiaron de coordenadas y conservan su estado: ' + esc(listaIds(r.ids_movidos)) + '.</div>' : '') +
             (r.ids_faltantes && r.ids_faltantes.length && r.ids_nuevos && r.ids_nuevos.length ? '<div class="amb">🔁 Si algún pozo solo cambió de ID, usa «Revisar cambios de ID» en la lista de planos.</div>' : '') +
-            (r.faltantes ? '<div class="amb">⚠ ' + r.faltantes + ' pozo(s) ya no vienen en esta versión (se conservan con su avance): ' + esc(listaIds(r.ids_faltantes)) + '.</div>' : '') +
+            (r.faltantes ? '<div class="amb">⚠ ' + r.faltantes + ' pozo(s) ya no vienen en esta carga (se conservan con su avance): ' + esc(listaIds(r.ids_faltantes)) + '.</div>' : '') +
             '</div>';
         } catch (err) {
-          res += '<div class="card bad"><b>✗ Plano ' + esc(p.nombre) + ' v' + p.version + '</b><br>' + esc(err.red ? 'Sin conexión. No se subió.' : err.message) + '</div>';
+          res += '<div class="card bad"><b>✗ Plano ' + esc(p.nombre) + '</b><br>' + esc(err.red ? 'Sin conexión. No se subió.' : err.message) + '</div>';
         }
       }
       entradas = [];
