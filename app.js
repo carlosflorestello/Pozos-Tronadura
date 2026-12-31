@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v5';
+const VERSION_APP = 'v6';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -194,6 +194,23 @@ async function rpc(fn, args) {
    Lector del CSV de Geomensura (sin encabezados, 7 columnas por posición)
    1 Este · 2 Norte · 3 Largo · 4 ID pozo · 5 Cota · 6 Versión · 7 Código plano
    --------------------------------------------------------------------- */
+/* Resuelve los pozos con ID repetido de un plano. modo: primero | ultimo | ninguno | renombrar */
+function resolverDuplicados(plano, modo, desde) {
+  const filas = plano.dup.filas, rep = new Set(plano.dup.repetidos);
+  const cuenta = new Map(); const total = new Map();
+  for (const f of filas) total.set(f.id, (total.get(f.id) || 0) + 1);
+  let sig = Number(desde);
+  const out = [];
+  for (const f of filas) {
+    if (!rep.has(f.id)) { out.push(f); continue; }
+    const k = (cuenta.get(f.id) || 0) + 1; cuenta.set(f.id, k);
+    if (modo === 'primero') { if (k === 1) out.push(f); }
+    else if (modo === 'ultimo') { if (k === total.get(f.id)) out.push(f); }
+    else if (modo === 'renombrar') { out.push(k === 1 ? f : Object.assign({}, f, { id: sig++ })); }
+    /* ninguno: no se agrega ninguno de los repetidos */
+  }
+  plano.pozos = out; plano.dupResuelto = modo; plano.dup = null;
+}
 function parseCsv(texto) {
   const errores = [];
   const avisos = [];
@@ -227,14 +244,15 @@ function parseCsv(texto) {
   for (const [codigo, fs] of grupos) {
     const versiones = [...new Set(fs.map((f) => f.version))];
     if (versiones.length > 1) { errores.push('El plano ' + codigo + ' trae más de una versión (' + versiones.join(', ') + ').'); continue; }
-    const vistos = new Set();
-    const dup = [];
-    for (const f of fs) { if (vistos.has(f.id)) dup.push(f.id); vistos.add(f.id); }
-    if (dup.length) { errores.push('El plano ' + codigo + ' repite pozos: ' + listaIds([...new Set(dup)], 10) + '.'); continue; }
-    planos.push({
-      id: codigo, banco: codigo.slice(0, 3), nombre: codigo.slice(3), version: versiones[0],
-      pozos: fs.map((f) => ({ id: f.id, este: f.este, norte: f.norte, largo: f.largo, cota: f.cota }))
-    });
+    const porId = new Map();
+    for (const f of fs) { if (!porId.has(f.id)) porId.set(f.id, []); porId.get(f.id).push(f); }
+    const repetidos = [...porId.entries()].filter((x) => x[1].length > 1);
+    const toPozo = (f) => ({ id: f.id, este: f.este, norte: f.norte, largo: f.largo, cota: f.cota });
+    const plano = { id: codigo, banco: codigo.slice(0, 3), nombre: codigo.slice(3), version: versiones[0], pozos: [] };
+    if (repetidos.length) {
+      plano.dup = { filas: fs.map(toPozo), repetidos: repetidos.map((x) => x[0]) };
+    } else plano.pozos = fs.map(toPozo);
+    planos.push(plano);
   }
   return { planos, errores, avisos, filas: filas.length };
 }
@@ -1335,6 +1353,19 @@ function openCargar() {
       if (en.errores.length) { h += '<div class="card bad"><b>' + esc(en.archivo) + '</b><br>' + en.errores.slice(0, 6).map(esc).join('<br>') + (en.errores.length > 6 ? '<br>…y ' + (en.errores.length - 6) + ' más' : '') + '</div>'; errores.push(en.archivo); }
       for (const av of en.avisos) h += '<div class="card"><small class="mut">' + esc(en.archivo) + ': ' + esc(av) + '</small></div>';
       for (const p of en.planos) {
+        if (p.dup) {
+          const ei = entradas.indexOf(en), pi = en.planos.indexOf(p);
+          const maxId = Math.max.apply(null, p.dup.filas.map((f) => f.id)) + 1;
+          h += '<div class="card bad"><b>Plano ' + esc(p.nombre) + '</b> · ' + esc(en.archivo) + '<br>Hay ' + p.dup.repetidos.length + ' ID de pozo repetido(s): ' + esc(listaIds(p.dup.repetidos, 10)) + '.' +
+            '<p class="mut small">Elige qué hacer con los repetidos para poder subir el plano:</p>' +
+            '<div class="dupbtns"><button class="btn" data-act="dupres" data-m="primero" data-e="' + ei + '" data-p="' + pi + '">Dejar solo el primero</button> ' +
+            '<button class="btn" data-act="dupres" data-m="ultimo" data-e="' + ei + '" data-p="' + pi + '">Dejar solo el último</button> ' +
+            '<button class="btn warn" data-act="dupres" data-m="ninguno" data-e="' + ei + '" data-p="' + pi + '">Eliminar todos los repetidos</button></div>' +
+            '<div class="dupren"><label class="small mut">Renombrar: el primero conserva su ID y los demás reciben IDs nuevos desde <input type="number" class="dupstart" value="' + maxId + '" min="0" style="width:90px"></label> ' +
+            '<button class="btn" data-act="dupres" data-m="renombrar" data-e="' + ei + '" data-p="' + pi + '">Renombrar repetidos</button></div></div>';
+          errores.push('dup:' + p.id);
+          continue;
+        }
         const vig = S.cache && S.cache.planos.find((x) => x.id === p.id);
         const tro = S.cache && S.cache.tronados.find((x) => x.id === p.id);
         let estado = 'Plano nuevo.', bloqueado = false;
@@ -1343,8 +1374,9 @@ function openCargar() {
         else if (vig && p.version === vig.version) estado = 'Reemplaza la misma versión (' + vig.version + ').';
         else if (vig) estado = 'Versión nueva: reemplaza la ' + vig.version + ' y conserva el avance.';
         p._bloqueado = bloqueado;
+        const nota = p.dupResuelto ? '<div class="amb">ID repetidos: ' + ({ primero: 'se dejó solo el primero de cada uno', ultimo: 'se dejó solo el último de cada uno', ninguno: 'se eliminaron todos los repetidos', renombrar: 'se renombraron con IDs nuevos' })[p.dupResuelto] + '.</div>' : '';
         h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Plano ' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · versión ' + p.version +
-          ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div></div>';
+          ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div>' + nota + '</div>';
         if (bloqueado) errores.push(en.archivo);
       }
     }
@@ -1396,6 +1428,18 @@ function openCargar() {
       await sync();
       pintarPrev(res);
       pintarLista();
+    } else if (b.dataset.act === 'dupres') {
+      const pl = entradas[Number(b.dataset.e)] && entradas[Number(b.dataset.e)].planos[Number(b.dataset.p)];
+      if (!pl || !pl.dup) return;
+      let desde = 0;
+      if (b.dataset.m === 'renombrar') {
+        const inp = b.closest('.card').querySelector('.dupstart');
+        desde = Number(inp && inp.value);
+        const usados = new Set(pl.dup.filas.map((f) => f.id));
+        if (!Number.isInteger(desde) || desde < 0 || usados.has(desde)) { toast('Ingresa un ID inicial entero que no exista en el plano.'); return; }
+      }
+      resolverDuplicados(pl, b.dataset.m, desde);
+      pintarPrev();
     } else if (b.dataset.act === 'cambioid') {
       const id = b.dataset.id, pares = paresCambioId(id);
       const box = sh.querySelector('#idrev');
@@ -1567,7 +1611,7 @@ async function init() {
    Arranque y exportación para pruebas
    --------------------------------------------------------------------- */
 const API = {
-  S, Store, rpc, parseCsv, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
+  S, Store, rpc, parseCsv, resolverDuplicados, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
   canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo

@@ -1,7 +1,7 @@
 /* Service worker: deja la app instalada para abrirla SIN internet.
    Estrategia: responde desde el celular al tiro y actualiza en segundo plano.
    Los datos de Supabase NO pasan por aquí (se guardan en la propia app). */
-const VERSION = 'v5';
+const VERSION = 'v6';
 const CACHE = 'tronadura-' + VERSION;
 const SHELL = ['./', 'index.html', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
