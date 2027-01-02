@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v10';
+const VERSION_APP = 'v10.1';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -340,8 +340,11 @@ function pendientesMuestreo(datos) {
   const ids = new Set();
   let perforados = 0;
   if (!datos) return { ids, perforados, pendientes: 0 };
+  // Zona estéril (v10.1): lo pendiente son solo los pozos propuestos con doble anillo rosado, no toda la zona.
+  const me = muestreoEsteril(datos, geoDe(datos));
   for (const p of datos.pozos) {
     if (p.v === false) continue;
+    if (me.zonaIds.has(p.id) && !me.activos.has(p.id)) continue;
     const mp = marcaDe(datos, p.id, 'perforacion');
     if (!mp || esBase('perforacion', mp.s)) continue;
     perforados++;
