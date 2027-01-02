@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v8';
+const VERSION_APP = 'v9';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -18,7 +18,7 @@ const AREAS = [
   { id: 'perforacion', nombre: 'Perforación',   icono: '🔩' },
   { id: 'geologia',    nombre: 'Geología',      icono: '🪨' },
   { id: 'tronadura',   nombre: 'Tronadura',     icono: '💥' },
-  { id: 'qaqc',        nombre: 'QAQC',          icono: '🧪' },
+  { id: 'qaqc',        nombre: 'OGC',           icono: '🧪' },
   { id: 'geomensura',  nombre: 'Geomensura',    icono: '📐' },
   { id: 'admin',       nombre: 'Administrador', icono: '👑' }
 ];
@@ -78,7 +78,9 @@ const S = {
   halo: true,          // halo de seguridad de 20 m (solo se dibuja en la vista Tronadura)
   planoId: null,
   archivado: false,
-  mode: 'punto',       // punto | area | varios
+  mode: 'punto',       // punto | area | varios | recta (solo OGC)
+  recta: null,         // recta divisoria de OGC: {plano, a:[x,y], b:[x,y]|null}
+  rectaForzar: 'libre',// libre | horizontal | vertical
   brush: undefined,    // undefined = nada elegido | 'borrar' | id de estado
   sel: new Set(),
   undo: null,
@@ -372,6 +374,30 @@ function openGrupo() {
     '<div class="grupos">' + GRUPOS.map((n) => '<button class="gbtn' + (actual === n ? ' on' : '') + (prog === n ? ' sug' : '') + '" data-act="setgrupo" data-g="' + n + '">Grupo ' + n + (prog === n ? '<small>le toca ahora</small>' : '') + '</button>').join('') + '</div>' +
     '<p class="mut small">Se vuelve a preguntar pasadas 12 horas.</p>');
   return sh;
+}
+
+/* Orden de la lista de planos: primero banco, luego polvorazo. */
+function ordenPlanos(lista) {
+  const num = (t) => { const n = Number(String(t).replace(/\D/g, '')); return Number.isFinite(n) ? n : 0; };
+  return [...lista].sort((a, b) => num(a.banco) - num(b.banco) || String(a.banco).localeCompare(String(b.banco)) ||
+    num(a.nombre) - num(b.nombre) || String(a.nombre).localeCompare(String(b.nombre)));
+}
+
+/* Pozos largos (alargue o hundimiento): 15 m o más. */
+const LARGO_MIN_M = 15;
+const COLOR_LARGO = '#e879f9';
+const esLargo = (p) => p.l != null && p.l >= LARGO_MIN_M;
+
+/* Recta divisoria (OGC): reparte los pozos a la izquierda o a la derecha de la recta A→B. */
+function divideRecta(geo, a, b, tol) {
+  tol = tol == null ? 0.25 : tol;
+  const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy) || 1;
+  const izq = [], der = [], sobre = [];
+  for (const p of geo.pts) {
+    const dist = (dx * (p.y - a[1]) - dy * (p.x - a[0])) / L;   // >0 izquierda, <0 derecha (norte arriba)
+    if (Math.abs(dist) <= tol) sobre.push(p.id); else if (dist > 0) izq.push(p.id); else der.push(p.id);
+  }
+  return { izq, der, sobre };
 }
 
 /* QAQC: clasificación del plano según las marcas Mineral / Estéril de sus pozos. */
@@ -893,14 +919,14 @@ function renderTop() {
   $('whoSub').textContent = canPaint() ? 'Editando' : 'Solo vista';
   const sel = $('selPlano');
   let opts = '';
-  const planos = S.cache ? S.cache.planos : [];
+  const planos = ordenPlanos(S.cache ? S.cache.planos : []);
   for (const p of planos) {
     opts += '<option value="v:' + esc(p.id) + '"' + (!S.archivado && p.id === S.planoId ? ' selected' : '') + '>' +
-      esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · carga ' + p.version + '</option>';
+      'banco ' + esc(p.banco) + ' · ' + esc(p.nombre) + ' · carga ' + p.version + '</option>';
   }
   if (S.archivado && S.archivados[S.planoId]) {
     const pl = S.archivados[S.planoId].plano;
-    opts += '<option value="a:' + esc(pl.id) + '" selected>' + esc(pl.nombre) + ' · tronado</option>';
+    opts += '<option value="a:' + esc(pl.id) + '" selected>' + 'banco ' + esc(pl.banco) + ' · ' + esc(pl.nombre) + ' · tronado</option>';
   }
   if (!opts) opts = '<option value="">Sin planos</option>';
   sel.innerHTML = opts;
@@ -934,7 +960,8 @@ function renderHint() {
   let t = '';
   if (!d) t = '';
   else if (canPaint()) {
-    if (S.brush === undefined) t = 'Elige una opción abajo para pintar';
+    if (S.mode === 'recta' && S.view === 'qaqc') t = (S.recta && S.recta.a && !S.recta.b) ? 'Toca el segundo punto de la recta' : 'Toca dos puntos del plano para trazar la recta';
+    else if (S.brush === undefined) t = 'Elige una opción abajo para pintar';
     else if (S.mode === 'area') t = 'Arrastra para dibujar un recuadro';
     else if (S.mode === 'varios') t = 'Toca pozos para seleccionarlos y luego aplica';
   }
@@ -963,10 +990,13 @@ function renderDock() {
   const cnt = contar(datos, S.view);
   const estados = estadosDeArea(S.view);
   const paint = canPaint();
+  if (datos.pozos.some(esLargo)) {
+    html += '<div class="halo-row leyenda"><span><b style="color:' + COLOR_LARGO + '">Número magenta</b> = pozo largo (alargue o hundimiento, ' + LARGO_MIN_M + ' m o más)</span></div>';
+  }
   if (S.view === 'geologia' && !S.archivado) {
     const b = pendientesMuestreo(datos);
     html += '<div class="halo-row brecha"><span>🧪 Pendientes de muestreo: <b>' + b.pendientes + '</b> de ' + b.perforados + ' perforados</span>' +
-      (b.pendientes ? '<span class="cel">○ anillo celeste</span>' : '') + '</div>';
+      (b.pendientes ? '<span class="cel">○ anillo celeste = pozo por muestrear</span>' : '') + '</div>';
     const tt = turnoDe(Date.now());
     const gv = grupoVigente();
     const dt = produccionTurno(datos, tt.key, gv);
@@ -996,11 +1026,17 @@ function renderDock() {
       : esc(nombreArea(a)) + ' no marca avance. Usa ☰ para cargar planos.') + '</div>';
   } else {
     html += '<div class="modes">' +
-      ['punto:Punto a punto', 'area:Por área', 'varios:Varios puntos'].map((m) => {
+      ['punto:Punto a punto', 'area:Por área', 'varios:Varios puntos'].concat(S.view === 'qaqc' ? ['recta:Dividir con recta'] : []).map((m) => {
         const p = m.split(':');
         return '<button class="mode' + (S.mode === p[0] ? ' on' : '') + '" data-act="mode" data-m="' + p[0] + '">' + p[1] + '</button>';
       }).join('') +
       '<button class="mode undo" data-act="undo"' + (S.undo ? '' : ' disabled') + '>↶ Deshacer</button></div>';
+    if (S.mode === 'recta' && S.view === 'qaqc') {
+      html += '<div class="modes"><span class="mut small">Recta:</span>' +
+        ['libre:Libre', 'horizontal:Horizontal', 'vertical:Vertical'].map((m) => { const p = m.split(':');
+          return '<button class="mode' + (S.rectaForzar === p[0] ? ' on' : '') + '" data-act="rforzar" data-f="' + p[0] + '">' + p[1] + '</button>'; }).join('') +
+        '<button class="mode" data-act="rborrar"' + (S.recta ? '' : ' disabled') + '>Borrar recta</button></div>';
+    }
     if (S.mode === 'varios') {
       html += '<div class="selbar"><span>' + S.sel.size + ' seleccionado(s)</span>' +
         '<button class="btn" data-act="applysel"' + (S.sel.size ? '' : ' disabled') + '>Aplicar</button>' +
@@ -1109,7 +1145,36 @@ function draw() {
       ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
       ctx.beginPath(); ctx.arc(q[0], q[1], r + 3, 0, Math.PI * 2); ctx.stroke();
     }
-    if (conEtiqueta) { ctx.fillStyle = 'rgba(232,234,240,.85)'; ctx.fillText(p.id, q[0], q[1] + r + 11); }
+    if (conEtiqueta) {
+      const fs = clamp(r * 1.15, 9, 12);
+      if (esLargo(p)) { ctx.font = 'bold ' + fs + 'px system-ui,sans-serif'; ctx.fillStyle = COLOR_LARGO; }
+      else ctx.fillStyle = 'rgba(232,234,240,.85)';
+      ctx.fillText(p.id, q[0], q[1] + r + 11);
+      if (esLargo(p)) ctx.font = fs + 'px system-ui,sans-serif';
+    }
+  }
+  if (S.recta && S.recta.a && S.view === 'qaqc' && S.mode === 'recta' && S.recta.plano === S.planoId) {
+    const A = toScreen(vp, S.recta.a[0], S.recta.a[1]);
+    ctx.save();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = 'bold 12px system-ui,sans-serif';
+    let B = null;
+    if (S.recta.b) {
+      B = toScreen(vp, S.recta.b[0], S.recta.b[1]);
+      const L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1, ux = (B[0] - A[0]) / L, uy = (B[1] - A[1]) / L, far = 5000;
+      ctx.setLineDash([8, 5]);
+      ctx.beginPath(); ctx.moveTo(A[0] - ux * far, A[1] - uy * far); ctx.lineTo(A[0] + ux * far, A[1] + uy * far); ctx.stroke();
+      ctx.setLineDash([]);
+      const mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2;
+      ctx.beginPath(); ctx.moveTo(mx + ux * 9, my + uy * 9); ctx.lineTo(mx - ux * 6 + uy * 6, my - uy * 6 - ux * 6); ctx.lineTo(mx - ux * 6 - uy * 6, my - uy * 6 + ux * 6); ctx.closePath(); ctx.fill();
+      const lx = uy, ly = -ux;   // izquierda de la dirección A→B en pantalla
+      ctx.fillStyle = '#22d3ee'; ctx.fillText('Izquierda', mx + lx * 34, my + ly * 34 + 4); ctx.fillText('Derecha', mx - lx * 34, my - ly * 34 + 4);
+    }
+    for (const [P, t] of [[A, 'A'], [B, 'B']]) {
+      if (!P) continue;
+      ctx.fillStyle = '#4f7cff'; ctx.beginPath(); ctx.arc(P[0], P[1], 9, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.fillText(t, P[0], P[1] + 4);
+    }
+    ctx.restore();
   }
   if (S.rect) {
     const x = Math.min(S.rect.x0, S.rect.x1), y = Math.min(S.rect.y0, S.rect.y1);
@@ -1139,7 +1204,7 @@ function showInfo(p) {
       esc(e ? e.nombre : 'Sin marca') + '</b><small>' + (m && m.t ? fmtHora(m.t) + (a === 'geologia' && m.g ? ' · G' + m.g + ' ' + turnoDe(m.t).nombre : '') + (m.pend ? ' · sin enviar' : '') : '') + '</small></div>';
   }).join('');
   i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
-    '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
+    '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' + (esLargo(p) ? ' (pozo largo)' : '') : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
     (p.v ? '' : ' · <span class="amb">ya no viene en la última carga</span>') + '</p>' + lineas;
   i.hidden = false;
 }
@@ -1148,9 +1213,11 @@ function hideInfo() { const i = $('info'); if (i) i.hidden = true; }
 function onTap(x, y) {
   const geo = geoDe(datosPlano());
   if (!geo) return;
+  if (S.mode === 'recta' && S.view === 'qaqc' && canPaint()) { hideInfo(); tapRecta(x, y, geo); return; }
   const hit = hitTest(geo, S.vp, x, y);
   if (!hit) { hideInfo(); return; }
   if (!canPaint() || S.mode === 'area') { showInfo(hit); return; }
+  if (S.mode === 'recta' && S.view === 'qaqc') { hideInfo(); return; }
   hideInfo();
   if (S.mode === 'varios') {
     if (S.sel.has(hit.id)) S.sel.delete(hit.id); else S.sel.add(hit.id);
@@ -1161,6 +1228,61 @@ function onTap(x, y) {
   const n = applyToWells([hit.id], brushValue());
   const e = S.brush === 'borrar' ? null : estadoDe(S.brush);
   toast('Pozo ' + hit.id + ' · ' + (e ? e.nombre : 'sin marca') + (n ? '' : ' (sin cambios)'), 1100);
+}
+/* ---- Recta divisoria (OGC) ---- */
+function tapRecta(sx, sy, geo) {
+  const w = [(sx - S.vp.tx) / S.vp.s, (S.vp.ty - sy) / S.vp.s];
+  let r = S.recta;
+  if (!r || r.plano !== S.planoId || r.b) { S.recta = { plano: S.planoId, a: w, b: null }; }
+  else {
+    let b = w;
+    if (S.rectaForzar === 'horizontal') b = [w[0], r.a[1]]; else if (S.rectaForzar === 'vertical') b = [r.a[0], w[1]];
+    if (Math.hypot(b[0] - r.a[0], b[1] - r.a[1]) * S.vp.s < 12) { toast('Toca un punto más lejos del primero.'); return; }
+    r.b = b;
+    abrirRecta(geo);
+  }
+  renderDock(); renderHint(); requestDraw();
+}
+function abrirRecta(geo) {
+  const r = S.recta;
+  if (!r || !r.b) return;
+  const idM = estadoQaqc('mineral'), idE = estadoQaqc('esteril');
+  if (idM == null || idE == null) { toast('Faltan las opciones Mineral o Estéril en OGC. Revisa Opciones del administrador.', 4000); return; }
+  const { izq, der, sobre } = divideRecta(geo, r.a, r.b);
+  const sel = { izq: 'nada', der: 'nada' };
+  const cM = (estadoDe(idM) || {}).color || '#f59e0b', cE = (estadoDe(idE) || {}).color || '#14b8a6';
+  const fila = (lado, nombre, n) => '<div class="card"><b>Lado ' + nombre + '</b> · ' + n + ' pozo(s)<div class="modes">' +
+    '<button class="mode" data-r="' + lado + ':mineral"><i style="background:' + cM + '"></i>Mineral</button>' +
+    '<button class="mode" data-r="' + lado + ':esteril"><i style="background:' + cE + '"></i>Estéril</button>' +
+    '<button class="mode" data-r="' + lado + ':nada">Sin cambio</button></div></div>';
+  const sh = openSheet('Dividir el plano con la recta',
+    '<p class="mut">Mirando desde el punto A hacia el punto B. ¿Qué es cada lado?</p>' + fila('izq', 'izquierdo', izq.length) + fila('der', 'derecho', der.length) +
+    (sobre.length ? '<p class="mut small">' + sobre.length + ' pozo(s) justo sobre la recta no se pintan.</p>' : '') +
+    '<div class="selbar"><button class="btn" id="rAplicar" disabled>Aplicar</button><button class="btn ghost" data-act="closesheet">Cancelar</button></div>');
+  const pintar = () => {
+    sh.querySelectorAll('button[data-r]').forEach((b) => { const p = b.dataset.r.split(':'); b.classList.toggle('on', sel[p[0]] === p[1]); });
+    sh.querySelector('#rAplicar').disabled = sel.izq === 'nada' && sel.der === 'nada';
+  };
+  pintar();
+  sh.addEventListener('click', (ev) => {
+    const o = ev.target.closest('button[data-r]');
+    if (o) { const p = o.dataset.r.split(':'); sel[p[0]] = p[1]; pintar(); return; }
+    if (ev.target.closest('#rAplicar')) {
+      let items = [], tot = 0;
+      const planoId = S.planoId;
+      for (const [lado, ids] of [['izq', izq], ['der', der]]) {
+        if (sel[lado] === 'nada') continue;
+        S.undo = null;
+        tot += applyToWells(ids, sel[lado] === 'mineral' ? idM : idE);
+        if (S.undo) items = items.concat(S.undo.items);
+      }
+      S.undo = items.length ? { planoId, area: S.view, items } : null;
+      S.recta = null;
+      closeSheet();
+      toast(tot + ' pozo(s) pintados.', 2200);
+      renderDock(); renderHint(); requestDraw();
+    }
+  });
 }
 function finishRect() {
   const r = S.rect;
@@ -1271,6 +1393,7 @@ function openMenu() {
   if ((a === 'tronadura' || a === 'admin') && datosPlano()) {
     items.push(S.archivado ? ['reabrir', '↩️', 'Reabrir plano (volver a vigentes)'] : ['tronar', '💥', 'Marcar este plano como tronado']);
   }
+  if (a === 'geomensura' || a === 'admin') items.push(['delplano', '🗑️', 'Eliminar planos']);
   items.push(['tronados', '🗂️', 'Planos tronados']);
   if (a === 'admin') items.push(['admin', '⚙️', 'Opciones, colores y claves']);
   items.push(['logout', '🚪', 'Cerrar sesión']);
@@ -1283,6 +1406,7 @@ async function menuAction(m) {
   closeSheet();
   if (m === 'sync') { await sync(); if (!S.error && !S.offline) toast('Sincronizado.'); else if (S.offline) toast('Sin conexión.'); }
   else if (m === 'cargar') openCargar();
+  else if (m === 'delplano') openEliminarPlanos();
   else if (m === 'admin') openAdmin();
   else if (m === 'tronados') openTronados();
   else if (m === 'logout') logout();
@@ -1310,13 +1434,60 @@ async function menuAction(m) {
   }
 }
 
+/* ---- Eliminar planos (Geomensura y administrador) ---- */
+function persistArchivados() {
+  const plain = {};
+  for (const k of Object.keys(S.archivados)) {
+    const a = S.archivados[k];
+    plain[k] = { plano: a.plano, pozos: a.pozos.map((p) => ({ id: p.id, e: p.e, n: p.n, l: p.l, c: p.c, v: p.v })),
+                 marcas: [...a.marcas].map(([key, v]) => { const s = key.split('|'); return { w: Number(s[0]), a: s[1], s: v.s, t: v.t }; }) };
+  }
+  Store.set('archivados', plain);
+}
+function openEliminarPlanos() {
+  const sh = openSheet('Eliminar planos',
+    '<p class="mut">Elige el plano que quieres eliminar. Se borra con todos sus pozos y marcas y no se puede deshacer. Los demás planos no se tocan.</p><div id="ellista"></div>');
+  const pintar = () => {
+    const vig = ordenPlanos(S.cache ? S.cache.planos : []);
+    const tro = S.cache ? S.cache.tronados : [];
+    const fila = (p, txt) => '<div class="card"><b>banco ' + esc(p.banco) + ' · ' + esc(p.nombre) + '</b> · carga ' + p.version + ' · ' + txt +
+      '<br><button class="btn warn" data-act="delplan" data-id="' + esc(p.id) + '">🗑️ Eliminar este plano</button></div>';
+    sh.querySelector('#ellista').innerHTML = (vig.length || tro.length)
+      ? (vig.length ? '<h3>Vigentes</h3>' + vig.map((p) => fila(p, p.pozos + ' pozos')).join('') : '') +
+        (tro.length ? '<h3>Tronados</h3>' + tro.map((p) => fila(p, 'tronado')).join('') : '')
+      : '<p class="mut">No hay planos cargados.</p>';
+  };
+  pintar();
+  sh.addEventListener('click', async (ev) => {
+    const b = ev.target.closest('button[data-act="delplan"]');
+    if (!b) return;
+    const id = b.dataset.id;
+    const todos = (S.cache ? S.cache.planos : []).concat(S.cache ? S.cache.tronados : []);
+    const p = todos.find((x) => x.id === id);
+    if (!p) return;
+    const vig = S.cache.planos.some((x) => x.id === id);
+    const nPoz = vig ? (S.cache.pozos[id] || []).length : null;
+    if (!confirm('¿Eliminar el plano banco ' + p.banco + ' · ' + p.nombre + '?\n' + (nPoz != null ? 'Tiene ' + nPoz + ' pozos con sus marcas.\n' : '') +
+      'Se borra todo y esto NO se puede deshacer.')) return;
+    const r = await needOnline(() => rpc('eliminar_plano', { p_token: S.session.token, p_plano: id }));
+    if (!r) return;
+    S.queue = S.queue.filter((i) => i.p !== id); persistQueue();
+    if (S.archivados[id]) { delete S.archivados[id]; persistArchivados(); }
+    if (S.planoId === id) { S.planoId = null; S.archivado = false; S.fitKey = null; S.sel.clear(); S.undo = null; }
+    S.recta = null;
+    await sync();
+    toast('Plano eliminado (' + r.pozos + ' pozos, ' + r.marcas + ' marcas).', 3500);
+    pintar(); refreshAll();
+  });
+}
+
 /* ---- Planos tronados ---- */
 function openTronados() {
   const lista = S.cache ? S.cache.tronados : [];
   openSheet('Planos tronados',
     lista.length
       ? '<div class="menu">' + lista.map((p) => '<button class="mi" data-act="abrirarch" data-id="' + esc(p.id) + '"><span>🗂️</span>' +
-          esc(p.nombre) + ' · banco ' + esc(p.banco) + ' · carga ' + p.version +
+          'banco ' + esc(p.banco) + ' · ' + esc(p.nombre) + ' · carga ' + p.version +
           '<small>' + (p.tronado ? 'Tronado ' + fmtHora(p.tronado) : '') + (S.archivados[p.id] ? ' · guardado en este equipo' : '') + '</small></button>').join('') + '</div>'
       : '<p class="mut">Todavía no hay planos tronados.</p>');
 }
@@ -1366,9 +1537,9 @@ function openCargar() {
 
   const pintarLista = () => {
     const cont = sh.querySelector('#lista');
-    const pl = S.cache ? S.cache.planos : [];
+    const pl = ordenPlanos(S.cache ? S.cache.planos : []);
     cont.innerHTML = pl.length ? pl.map((p) =>
-      '<div class="card"><b>' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · carga ' + p.version + ' · ' + p.pozos + ' pozos' +
+      '<div class="card"><b>banco ' + esc(p.banco) + ' · ' + esc(p.nombre) + '</b>' + ' · carga ' + p.version + ' · ' + p.pozos + ' pozos' +
       (p.faltantes ? '<div class="amb">⚠ ' + p.faltantes + ' pozo(s) ya no vienen en la última carga.</div>' +
         (paresCambioId(p.id).length ? '<div class="amb">🔁 ' + paresCambioId(p.id).length + ' pozo(s) parecen haber cambiado de ID (misma coordenada exacta).</div>' +
           '<button class="btn" data-act="cambioid" data-id="' + esc(p.id) + '">Revisar cambios de ID</button> ' : '') +
@@ -1405,7 +1576,7 @@ function openCargar() {
         else if (vig) estado = 'Reemplaza al plano cargado antes' + (vig.actualizado ? ' (' + new Date(vig.actualizado).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' }) + ')' : '') + ' y conserva el avance. Queda vigente esta carga.';
         p._bloqueado = bloqueado;
         const nota = p.dupResuelto ? '<div class="amb">ID repetidos: ' + ({ primero: 'se dejó solo el primero de cada uno', ultimo: 'se dejó solo el último de cada uno', ninguno: 'se eliminaron todos los repetidos', renombrar: 'se renombraron con IDs nuevos' })[p.dupResuelto] + '.</div>' : '';
-        h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Plano ' + esc(p.nombre) + '</b> · banco ' + esc(p.banco) + ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div>' + nota + '</div>';
+        h += '<div class="card' + (bloqueado ? ' bad' : '') + '"><b>Banco ' + esc(p.banco) + ' · plano ' + esc(p.nombre) + '</b>' + ' · ' + p.pozos.length + ' pozos<br><small class="mut">' + esc(en.archivo) + '</small><div>' + esc(estado) + '</div>' + nota + '</div>';
         if (bloqueado) errores.push(en.archivo);
       }
     }
@@ -1569,8 +1740,10 @@ function onClick(e) {
     case 'closesheet': closeSheet(); break;
     case 'mi': menuAction(b.dataset.m); break;
     case 'abrirarch': abrirArchivado(b.dataset.id); break;
-    case 'tab': S.view = b.dataset.v; S.sel.clear(); S.undo = null; S.brush = undefined; saveUi(); refreshAll(); hideInfo(); break;
-    case 'mode': S.mode = b.dataset.m; S.sel.clear(); S.rect = null; renderDock(); renderHint(); requestDraw(); break;
+    case 'tab': S.view = b.dataset.v; S.recta = null; if (S.mode === 'recta' && S.view !== 'qaqc') S.mode = 'punto'; S.sel.clear(); S.undo = null; S.brush = undefined; saveUi(); refreshAll(); hideInfo(); break;
+    case 'rforzar': S.rectaForzar = b.dataset.f; renderDock(); break;
+    case 'rborrar': S.recta = null; renderDock(); renderHint(); requestDraw(); break;
+    case 'mode': S.mode = b.dataset.m; S.sel.clear(); S.rect = null; S.recta = null; renderDock(); renderHint(); requestDraw(); break;
     case 'brush': S.brush = b.dataset.b === 'borrar' ? 'borrar' : Number(b.dataset.b); renderDock(); renderHint(); break;
     case 'applysel': {
       if (S.brush === undefined) { toast('Elige primero una opción de pintado.'); break; }
@@ -1583,7 +1756,7 @@ function onClick(e) {
     case 'qaplano': {
       const d = datosPlano();
       const id = estadoQaqc(b.dataset.t);
-      if (!d || id == null) { toast('No existe la opción ' + (b.dataset.t === 'mineral' ? 'Mineral' : 'Estéril') + ' en QAQC. Revisa Opciones del administrador.', 4000); break; }
+      if (!d || id == null) { toast('No existe la opción ' + (b.dataset.t === 'mineral' ? 'Mineral' : 'Estéril') + ' en OGC. Revisa Opciones del administrador.', 4000); break; }
       const ids = d.pozos.filter((p) => p.v !== false).map((p) => p.id);
       if (!confirm('Marcar los ' + ids.length + ' pozos del plano ' + d.plano.nombre + ' como ' + (b.dataset.t === 'mineral' ? 'MINERAL' : 'ESTÉRIL') + '?\nPuedes usar Deshacer justo después.')) break;
       const n = applyToWells(ids, id);
@@ -1653,7 +1826,7 @@ const API = {
   S, Store, rpc, parseCsv, resolverDuplicados, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
+  ordenPlanos, esLargo, LARGO_MIN_M, divideRecta, canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
