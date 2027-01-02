@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v9.2';
+const VERSION_APP = 'v10';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -436,6 +436,84 @@ function divideRecta(geo, a, b, tol) {
     if (Math.abs(dist) <= tol) sobre.push(p.id); else if (dist > 0) izq.push(p.id); else der.push(p.id);
   }
   return { izq, der, sobre };
+}
+
+/* ---------------- Muestreo estéril (v10) ----------------
+   Zona = pozos que OGC marcó como Estéril, sin precortes. Meta = 10 % de la zona, redondeado hacia arriba.
+   La app propone pozos repartidos de forma homogénea (k-means con semillas separadas). Es solo una guía:
+   cada pozo de la zona que Geología marca «Muestreado» cuenta, y suelta la propuesta sin muestrear más cercana. */
+const ESTERIL_PCT = 10, COLOR_PROPUESTA = '#fb7185';
+const propCache = { key: null, ids: [] };
+function seleccionHomogenea(pts, k) {
+  const n = pts.length;
+  if (!n || k <= 0) return [];
+  if (k >= n) return pts.map((p) => p.id);
+  let cx = 0, cy = 0;
+  for (const p of pts) { cx += p.x; cy += p.y; }
+  cx /= n; cy /= n;
+  const d2 = (a, b) => (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+  let first = pts[0], bd = Infinity;
+  for (const p of pts) { const d = d2(p, { x: cx, y: cy }); if (d < bd || (d === bd && p.id < first.id)) { bd = d; first = p; } }
+  const cen = [{ x: first.x, y: first.y }];
+  const dmin = pts.map((p) => d2(p, cen[0]));
+  while (cen.length < k) {
+    let bi = 0, bv = -1;
+    for (let i = 0; i < n; i++) if (dmin[i] > bv) { bv = dmin[i]; bi = i; }
+    cen.push({ x: pts[bi].x, y: pts[bi].y });
+    for (let i = 0; i < n; i++) { const d = d2(pts[i], cen[cen.length - 1]); if (d < dmin[i]) dmin[i] = d; }
+  }
+  for (let it = 0; it < 10; it++) {
+    const sx = new Float64Array(k), sy = new Float64Array(k), sn = new Int32Array(k);
+    for (const p of pts) {
+      let bj = 0, bv = Infinity;
+      for (let j = 0; j < k; j++) { const d = d2(p, cen[j]); if (d < bv) { bv = d; bj = j; } }
+      sx[bj] += p.x; sy[bj] += p.y; sn[bj]++;
+    }
+    let mov = 0;
+    for (let j = 0; j < k; j++) if (sn[j]) { const nx = sx[j] / sn[j], ny = sy[j] / sn[j]; mov += Math.abs(nx - cen[j].x) + Math.abs(ny - cen[j].y); cen[j] = { x: nx, y: ny }; }
+    if (mov < 1e-6) break;
+  }
+  const usado = new Set(), out = [];
+  for (const c of cen) {
+    let best = null, bv = Infinity;
+    for (const p of pts) { if (usado.has(p.id)) continue; const d = d2(p, c); if (d < bv || (d === bv && best && p.id < best.id)) { bv = d; best = p; } }
+    if (best) { usado.add(best.id); out.push(best.id); }
+  }
+  return out;
+}
+function estadoGeologiaMuestreado() {
+  const e = estadosDeArea('geologia').filter((x) => x.activo && normTxt(x.nombre) === 'muestreado')[0];
+  return e ? e.id : null;
+}
+function muestreoEsteril(datos, geo) {
+  const vacio = { zona: 0, meta: 0, hechos: 0, propuestos: new Set(), activos: new Set(), zonaIds: new Set(), cumplido: false };
+  if (!datos || !geo) return vacio;
+  const idE = estadoQaqc('esteril');
+  if (idE == null) return vacio;
+  const zona = [];
+  for (const p of geo.pts) {
+    if (p.pre || p.v === false) continue;
+    const mk = marcaDe(datos, p.id, 'qaqc');
+    if (mk && mk.s != null && mk.s === idE) zona.push(p);
+  }
+  if (!zona.length) return vacio;
+  const meta = Math.ceil(zona.length / (100 / ESTERIL_PCT));
+  const key = datos.plano.id + '|' + meta + '|' + zona.map((p) => p.id).join(',');
+  if (propCache.key !== key) { propCache.key = key; propCache.ids = seleccionHomogenea(zona, meta); }
+  const propuestos = new Set(propCache.ids);
+  const zonaIds = new Set(zona.map((p) => p.id));
+  const idM = estadoGeologiaMuestreado();
+  const muestreados = [];
+  if (idM != null) for (const p of zona) { const mg = marcaDe(datos, p.id, 'geologia'); if (mg && mg.s != null && mg.s === idM) muestreados.push(p); }
+  const activos = new Set(propuestos);
+  const orden = muestreados.slice().sort((a, b) => (propuestos.has(b.id) ? 1 : 0) - (propuestos.has(a.id) ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const s of orden) {
+    if (activos.has(s.id)) { activos.delete(s.id); continue; }
+    let best = null, bv = Infinity;
+    for (const id of activos) { const q = geo.byId.get(id); const d = (q.x - s.x) * (q.x - s.x) + (q.y - s.y) * (q.y - s.y); if (d < bv) { bv = d; best = id; } }
+    if (best != null) activos.delete(best);
+  }
+  return { zona: zona.length, meta, hechos: muestreados.length, propuestos, activos, zonaIds, cumplido: muestreados.length >= meta };
 }
 
 /* QAQC: clasificación del plano según las marcas Mineral / Estéril de sus pozos. */
@@ -1037,6 +1115,13 @@ function renderDock() {
       (hayLargo ? '<b style="color:' + COLOR_LARGO + '">Número magenta</b> = pozo largo (alargue o hundimiento, ' + LARGO_MIN_M + ' m o más). ' : '') +
       (geoL.nPre ? '<b style="color:' + COLOR_PRECORTE + '">Número verde</b> = precorte (' + geoL.nPre + ' pozos, por su ubicación en línea).' : '') + '</span></div>';
   }
+  if ((S.view === 'geologia' || S.view === 'qaqc') && !S.archivado) {
+    const me = muestreoEsteril(datos, geoL);
+    if (me.zona) {
+      html += '<div class="halo-row brecha"><span>🎯 Zona estéril: <b>' + me.zona + '</b> pozos (sin precortes) · meta ' + ESTERIL_PCT + '%: <b>' + me.meta + '</b> · muestreados: <b>' + me.hechos + '</b> de ' + me.meta + (me.cumplido ? ' ✔' : '') + '</span>' +
+        (me.activos.size ? '<span class="prop">◎ doble anillo rosado = propuesto (' + me.activos.size + ')</span>' : '') + '</div>';
+    }
+  }
   if (S.view === 'geologia' && !S.archivado) {
     const b = pendientesMuestreo(datos);
     html += '<div class="halo-row brecha"><span>🧪 Pendientes de muestreo: <b>' + b.pendientes + '</b> de ' + b.perforados + ' perforados</span>' +
@@ -1165,6 +1250,7 @@ function draw() {
   ctx.textAlign = 'center';
   if (S.view === 'tronadura' && S.halo) dibujaHalo(ctx, W, H, dpr, vp, pozosCargados(datos, geo));
   const pendM = (S.view === 'geologia' && !S.archivado) ? pendientesMuestreo(datos).ids : null;
+  const mEst = ((S.view === 'geologia' || S.view === 'qaqc') && !S.archivado) ? muestreoEsteril(datos, geo) : null;
   for (const p of geo.pts) {
     const q = toScreen(vp, p.x, p.y);
     if (q[0] < -20 || q[0] > W + 20 || q[1] < -20 || q[1] > H + 20) continue;
@@ -1176,6 +1262,11 @@ function draw() {
     if (pendM && pendM.has(p.id)) {   // perforado y sin muestrear
       ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.5;
       ctx.beginPath(); ctx.arc(q[0], q[1], r + 3.5, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (mEst && mEst.activos.has(p.id)) {   // propuesto para muestreo (10 % de la zona estéril)
+      ctx.strokeStyle = COLOR_PROPUESTA; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 6.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(q[0], q[1], r + 2.5, 0, Math.PI * 2); ctx.stroke();
     }
     if (!p.v) {   // ya no viene en la última carga del plano
       ctx.setLineDash([3, 3]); ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
@@ -1238,6 +1329,14 @@ function draw() {
   ctx.textAlign = 'right'; ctx.fillText('N ↑', W - 12, 20);
 }
 
+function notaEsteril(datos, p) {
+  const me = muestreoEsteril(datos, geoDe(datos));
+  if (!me.zona) return '';
+  if (p.pre) return '';
+  if (me.activos.has(p.id)) return '<p class="prop">◎ Propuesto para muestreo (zona estéril, ' + ESTERIL_PCT + '%)</p>';
+  if (me.zonaIds.has(p.id)) return '<p class="mut small">Zona estéril · no está en la propuesta</p>';
+  return '';
+}
 function showInfo(p) {
   const datos = datosPlano();
   const i = $('info');
@@ -1250,7 +1349,7 @@ function showInfo(p) {
   }).join('');
   i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
     '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' + (p.pre ? ' (precorte)' : esLargo(p) ? ' (pozo largo)' : '') : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
-    (p.v ? '' : ' · <span class="amb">ya no viene en la última carga</span>') + '</p>' + lineas;
+    (p.v ? '' : ' · <span class="amb">ya no viene en la última carga</span>') + '</p>' + notaEsteril(datos, p) + lineas;
   i.hidden = false;
 }
 function hideInfo() { const i = $('info'); if (i) i.hidden = true; }
@@ -1871,7 +1970,7 @@ const API = {
   S, Store, rpc, parseCsv, resolverDuplicados, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  ordenPlanos, esLargo, LARGO_MIN_M, detectaPrecortes, divideRecta, canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
+  ordenPlanos, esLargo, LARGO_MIN_M, detectaPrecortes, divideRecta, canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, muestreoEsteril, seleccionHomogenea, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
