@@ -9,7 +9,7 @@
 
 const CONFIG = Object.assign({ SUPABASE_URL: '', SUPABASE_ANON_KEY: '' }, root.TRONADURA_CONFIG || {});
 const HAS_DOM = typeof document !== 'undefined' && !!document.getElementById;
-const VERSION_APP = 'v9';
+const VERSION_APP = 'v9.2';
 
 /* ---------------------------------------------------------------------
    Constantes y utilidades
@@ -383,10 +383,48 @@ function ordenPlanos(lista) {
     num(a.nombre) - num(b.nombre) || String(a.nombre).localeCompare(String(b.nombre)));
 }
 
-/* Pozos largos (alargue o hundimiento): 15 m o más. */
+/* Pozos largos (alargue o hundimiento): 15 m o más, salvo los precortes. */
 const LARGO_MIN_M = 15;
 const COLOR_LARGO = '#e879f9';
-const esLargo = (p) => p.l != null && p.l >= LARGO_MIN_M;
+const esLargo = (p) => p.l != null && p.l >= LARGO_MIN_M && !p.pre;
+
+/* Precortes, detectados por geometría: filas de pozos muy juntos y alineados.
+   Se buscan cadenas de pozos con separación de hasta PRE_DIST_M entre vecinos, de al menos PRE_MIN pozos,
+   casi en línea recta (dispersión perpendicular de hasta PRE_DESV_M). Los valores son ajustables. */
+const PRE_DIST_M = 3.5, PRE_MIN = 4, PRE_DESV_M = 1.5;
+const COLOR_PRECORTE = '#a3e635';
+function detectaPrecortes(pts) {
+  const n = pts.length, D = PRE_DIST_M, celdas = new Map();
+  const padre = pts.map((_, i) => i);
+  const raiz = (i) => { while (padre[i] !== i) { padre[i] = padre[padre[i]]; i = padre[i]; } return i; };
+  const key = (cx, cy) => cx + ',' + cy;
+  pts.forEach((p, i) => { const k = key(Math.floor(p.x / D), Math.floor(p.y / D)); if (!celdas.has(k)) celdas.set(k, []); celdas.get(k).push(i); });
+  pts.forEach((p, i) => {
+    const cx = Math.floor(p.x / D), cy = Math.floor(p.y / D);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      for (const j of celdas.get(key(cx + dx, cy + dy)) || []) {
+        if (j <= i) continue;
+        if (Math.hypot(pts[j].x - p.x, pts[j].y - p.y) <= D) padre[raiz(i)] = raiz(j);
+      }
+    }
+  });
+  const comps = new Map();
+  for (let i = 0; i < n; i++) { const r = raiz(i); if (!comps.has(r)) comps.set(r, []); comps.get(r).push(i); }
+  const pre = new Set();
+  for (const idx of comps.values()) {
+    if (idx.length < PRE_MIN) continue;
+    let mx = 0, my = 0;
+    for (const i of idx) { mx += pts[i].x; my += pts[i].y; }
+    mx /= idx.length; my /= idx.length;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (const i of idx) { const dx = pts[i].x - mx, dy = pts[i].y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    sxx /= idx.length; syy /= idx.length; sxy /= idx.length;
+    const tr = sxx + syy, det = sxx * syy - sxy * sxy, disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    const l2 = tr / 2 - disc;   // varianza perpendicular a la línea
+    if (Math.sqrt(Math.max(0, l2)) <= PRE_DESV_M) for (const i of idx) pre.add(pts[i].id);
+  }
+  return pre;
+}
 
 /* Recta divisoria (OGC): reparte los pozos a la izquierda o a la derecha de la recta A→B. */
 function divideRecta(geo, a, b, tol) {
@@ -750,7 +788,9 @@ function buildGeo(pozos) {
     if (p.n < minN) minN = p.n; if (p.n > maxN) maxN = p.n;
   }
   const pts = pozos.map((p) => ({ id: p.id, x: p.e - minE, y: p.n - minN, l: p.l, c: p.c, v: p.v !== false }));
-  return { pts, minE, minN, w: maxE - minE, h: maxN - minN, byId: new Map(pts.map((p) => [p.id, p])) };
+  const pre = detectaPrecortes(pts);
+  for (const p of pts) p.pre = pre.has(p.id);
+  return { pts, minE, minN, w: maxE - minE, h: maxN - minN, byId: new Map(pts.map((p) => [p.id, p])), nPre: pre.size };
 }
 function geoDe(datos) {
   if (!datos) return null;
@@ -990,8 +1030,12 @@ function renderDock() {
   const cnt = contar(datos, S.view);
   const estados = estadosDeArea(S.view);
   const paint = canPaint();
-  if (datos.pozos.some(esLargo)) {
-    html += '<div class="halo-row leyenda"><span><b style="color:' + COLOR_LARGO + '">Número magenta</b> = pozo largo (alargue o hundimiento, ' + LARGO_MIN_M + ' m o más)</span></div>';
+  const geoL = geoDe(datos);
+  const hayLargo = geoL && geoL.pts.some(esLargo);
+  if (hayLargo || (geoL && geoL.nPre)) {
+    html += '<div class="halo-row leyenda"><span>' +
+      (hayLargo ? '<b style="color:' + COLOR_LARGO + '">Número magenta</b> = pozo largo (alargue o hundimiento, ' + LARGO_MIN_M + ' m o más). ' : '') +
+      (geoL.nPre ? '<b style="color:' + COLOR_PRECORTE + '">Número verde</b> = precorte (' + geoL.nPre + ' pozos, por su ubicación en línea).' : '') + '</span></div>';
   }
   if (S.view === 'geologia' && !S.archivado) {
     const b = pendientesMuestreo(datos);
@@ -1147,10 +1191,11 @@ function draw() {
     }
     if (conEtiqueta) {
       const fs = clamp(r * 1.15, 9, 12);
-      if (esLargo(p)) { ctx.font = 'bold ' + fs + 'px system-ui,sans-serif'; ctx.fillStyle = COLOR_LARGO; }
+      if (p.pre) { ctx.font = 'bold ' + fs + 'px system-ui,sans-serif'; ctx.fillStyle = COLOR_PRECORTE; }
+      else if (esLargo(p)) { ctx.font = 'bold ' + fs + 'px system-ui,sans-serif'; ctx.fillStyle = COLOR_LARGO; }
       else ctx.fillStyle = 'rgba(232,234,240,.85)';
       ctx.fillText(p.id, q[0], q[1] + r + 11);
-      if (esLargo(p)) ctx.font = fs + 'px system-ui,sans-serif';
+      if (p.pre || esLargo(p)) ctx.font = fs + 'px system-ui,sans-serif';
     }
   }
   if (S.recta && S.recta.a && S.view === 'qaqc' && S.mode === 'recta' && S.recta.plano === S.planoId) {
@@ -1204,7 +1249,7 @@ function showInfo(p) {
       esc(e ? e.nombre : 'Sin marca') + '</b><small>' + (m && m.t ? fmtHora(m.t) + (a === 'geologia' && m.g ? ' · G' + m.g + ' ' + turnoDe(m.t).nombre : '') + (m.pend ? ' · sin enviar' : '') : '') + '</small></div>';
   }).join('');
   i.innerHTML = '<button class="x" data-act="hideinfo" aria-label="Cerrar">✕</button><h4>Pozo ' + p.id + '</h4>' +
-    '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' + (esLargo(p) ? ' (pozo largo)' : '') : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
+    '<p class="mut">' + (p.l != null ? 'Largo ' + p.l.toFixed(1) + ' m' + (p.pre ? ' (precorte)' : esLargo(p) ? ' (pozo largo)' : '') : '') + (p.c != null ? ' · Cota ' + p.c.toFixed(2) : '') +
     (p.v ? '' : ' · <span class="amb">ya no viene en la última carga</span>') + '</p>' + lineas;
   i.hidden = false;
 }
@@ -1826,7 +1871,7 @@ const API = {
   S, Store, rpc, parseCsv, resolverDuplicados, buildGeo, fitView, hitTest, inRect, toScreen, zoomAt,
   setCache, normArchivado, datosPlano, ensurePlano, marcaDe, contar, enqueue, rebuildPend,
   applyToWells, undoLast, flushQueue, pullAll, sync, tryLogin, hashPin, logout, resetState,
-  ordenPlanos, esLargo, LARGO_MIN_M, divideRecta, canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
+  ordenPlanos, esLargo, LARGO_MIN_M, detectaPrecortes, divideRecta, canPaint, estadosDeArea, geoDe, pozosCargados, dibujaHalo, HALO_M, pendientesMuestreo, clasificaQaqc, turnoDe, grupoVigente, setGrupo, produccionTurno, programadoAhora, openGrupo
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 if (HAS_DOM && root.TRONADURA_DEBUG) root.__tronadura = API;   // solo para pruebas; apagado por defecto
